@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JBD · Монитор батареи</title>
+<style>
+:root{color-scheme:dark;--bg:#10181e;--panel:#17242c;--line:#30434d;--text:#edf3f4;--muted:#a6bbc3;--mint:#83e3be;--amber:#ffd08c}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px "Segoe UI",sans-serif}main{max-width:1440px;margin:auto;padding:26px clamp(14px,4vw,54px) 40px}
+header,.toolbar,.section-head,.connection{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding-bottom:18px;border-bottom:1px solid var(--line)}h1,h2,p{margin:0}h1{font-size:clamp(25px,4vw,37px);letter-spacing:-.035em}h2{font-size:19px}.muted,small{color:var(--muted)}small{font-size:14px}
+.badge{border:1px solid var(--line);padding:7px 11px;border-radius:4px;color:var(--mint);font-size:14px}.connection{margin:18px 0}.state{font-weight:600;display:flex;align-items:center;gap:10px}.dot{width:9px;height:9px;border-radius:50%;background:var(--amber);flex:none}.dot.online{background:var(--mint)}
+input,button,select,.download{font:inherit;padding:8px 11px;border-radius:4px;border:1px solid var(--line);background:#202f37;color:var(--text)}input{width:180px}.toolbar{justify-content:flex-end}.toolbar label{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--muted)}button,.download,select{cursor:pointer}.primary{background:var(--mint);color:#11241c;font-weight:650;border-color:transparent}button:disabled,.download[aria-disabled=true]{opacity:.48;cursor:default}.download{text-decoration:none}[hidden]{display:none!important}:focus-visible{outline:2px solid var(--amber);outline-offset:3px}
+.metrics{display:grid;grid-template-columns:repeat(5,1fr);background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:18px}.metric{padding:15px 16px;min-width:0}.metric+.metric{border-left:1px solid var(--line)}.metric strong{display:block;font:600 clamp(20px,3vw,32px) Consolas,monospace;margin-top:5px;overflow-wrap:anywhere}.metric small{display:block}
+.layout{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(315px,1fr);gap:16px;align-items:start}.panel{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;min-width:0}.section-head{margin-bottom:12px}.plot{width:100%;height:93px;display:block}.plot+.plot{border-top:1px solid var(--line)}.time-scale{display:flex;justify-content:space-between;padding:5px 8px 0 64px}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:right;font-variant-numeric:tabular-nums}th,td{padding:5px 4px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500}th:first-child,td:first-child{text-align:left}th:last-child,td:last-child{text-align:left;padding-left:8px}.group{padding:2px 7px;width:37px;text-align:center}.group[aria-pressed=true]{color:#12241b;background:var(--mint)}.suspect{color:var(--amber)}.lowest{color:#9dd4ff}.bar{width:100%;min-width:36px;height:4px;background:#2c4249;border-radius:4px;margin-top:4px}.fill{display:block;height:100%;background:var(--mint);border-radius:4px}.group-note{margin-top:10px;min-height:32px}
+.bottom{margin-top:16px}.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin:0;gap:9px 16px}.facts dt{font-size:14px;color:var(--muted)}.facts dd{margin:2px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.events{list-style:none;padding:0;margin:0;max-height:200px;overflow:auto}.events li{padding:7px 0;border-bottom:1px solid var(--line);font-size:14px;white-space:pre-wrap}.hint{margin-top:9px}.error{color:var(--amber);margin-bottom:8px}
+@media(max-width:900px){.layout{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(auto-fit,minmax(135px,1fr))}.metric+.metric{border-left:0}.metric{border-right:1px solid var(--line)}}
+</style>
+<main>
+  <header><div><h1>Монитор батареи JBD</h1><small>SP14S004P14S30A · ожидается 13 групп</small></div><span class="badge">Только чтение BMS</span></header>
+  <section class="connection" aria-label="Подключение">
+    <p class="state" role="status"><span class="dot" id="dot"></span><span id="status">Связь с локальным сервером…</span></p>
+    <form class="toolbar" id="controls"><label>BLE-адрес <input id="address" placeholder="Автопоиск" maxlength="17"></label><button class="primary" id="start">Подключить</button><button id="stop" type="button">Остановить</button><a class="download" id="csv" aria-disabled="true">Скачать CSV</a></form>
+  </section>
+  <p class="error" id="error" role="alert" hidden></p>
+  <section class="metrics" aria-label="Текущие показания">
+    <div class="metric"><small>Напряжение</small><strong id="voltage">—</strong></div>
+    <div class="metric"><small>Ток (+ заряд, − разряд)</small><strong id="current">—</strong></div>
+    <div class="metric"><small>Заряд</small><strong id="soc">—</strong></div>
+    <div class="metric"><small>Температура</small><strong id="temp">—</strong><small id="sensors"></small></div>
+    <div class="metric"><small>Разброс групп</small><strong id="spread">—</strong></div>
+  </section>
+  <div class="layout">
+    <section class="panel"><div class="section-head"><h2>Графики</h2><label><small>Окно </small><select id="range"><option value="15">15 с</option><option value="30">30 с</option><option value="60" selected>60 с</option></select></label></div>
+      <canvas class="plot" data-plot="0" aria-label="Напряжение батареи"></canvas><canvas class="plot" data-plot="1" aria-label="Ток"></canvas><canvas class="plot" data-plot="2" aria-label="Температура"></canvas><canvas class="plot" data-plot="3" aria-label="Разброс групп"></canvas><canvas class="plot" data-plot="4" aria-label="Напряжение групп"></canvas>
+      <div class="time-scale"><small id="past">−60 с</small><small>Последний замер</small></div>
+    </section>
+    <section class="panel"><div class="section-head"><h2>Группы аккумулятора</h2><small id="count">13 ожидается</small></div>
+      <table><thead><tr><th>№</th><th>Напряжение</th><th>Просадка</th><th>Оценка</th></tr></thead><tbody id="groups"></tbody></table>
+      <p class="group-note muted" id="load">Ожидание подключения</p><small>Выберите группу для её графика. Для расчёта просадки оставьте батарею в покое несколько секунд перед стартом.</small>
+    </section>
+  </div>
+  <div class="layout bottom">
+    <section class="panel"><div class="section-head"><h2>Журнал событий</h2></div><ol class="events" id="events"></ol></section>
+    <section class="panel"><div class="section-head"><h2>Состояние BMS</h2></div><dl class="facts" id="facts"></dl><p class="hint"><small>Метка «Проверить» означает, что группа просела на 50 мВ или больше и отстала от медианы просадок хотя бы на 40 мВ.</small></p></section>
+  </div>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const fmt=(value,digits,unit)=>value==null?"—":value.toLocaleString("ru-RU",{minimumFractionDigits:digits,maximumFractionDigits:digits})+" "+unit;
+const sign=(value,digits,unit)=>value>0?"+"+fmt(value,digits,unit):fmt(value,digits,unit);
+const set=(id,value)=>{$(id).textContent=value};
+let state={}, points=[], sequence=0, selected=null, shownEvents="", pending=false, formError="";
+const plots=[...document.querySelectorAll(".plot")];
+const rows=[];
+function updateGroups(cells,drops,suspects,balance){
+  const n=Math.max(13,cells.length);
+  while(rows.length<n){
+    const index=rows.length;
+    const tr=$("groups").insertRow();
+    const key=document.createElement("button");
+    key.className="group"; key.textContent=index+1; key.title="График группы "+(index+1);
+    key.onclick=()=>{selected=selected===index?null:index; render(); draw()};
+    tr.insertCell().append(key);
+    const v=tr.insertCell(), value=document.createElement("span"), bar=document.createElement("div"), fill=document.createElement("span");
+    bar.className="bar";fill.className="fill";bar.append(fill);v.append(value,bar);
+    rows.push({tr,key,value,fill,drop:tr.insertCell(),mark:tr.insertCell()});
+  }
+  const min=Math.min(...cells), max=Math.max(...cells);
+  rows.forEach(({tr,key,value,fill,drop,mark},i)=>{
+    const mv=cells[i], suspect=suspects.includes(i+1), balancing=(balance>>>i)&1;
+    tr.hidden=i>=n;
+    tr.className=suspect?"suspect":mv===min?"lowest":"";
+    key.setAttribute("aria-pressed",String(selected===i));
+    value.textContent=fmt(mv==null?null:mv/1000,3,"В");
+    fill.style.width=mv==null?"0%":(max===min?100:25+75*(mv-min)/(max-min))+"%";
+    drop.textContent=sign(drops[i],0,"мВ");
+    mark.textContent=[suspect?"Проверить":mv===min?"Минимум":"",balancing?"Баланс":""].filter(Boolean).join(" · ")||"—";
+  });
+}
+function render(){
+  const s=state.sample, [v,a,soc,mos,mask,count,temps]=s?.[1]??[];
+  const d=state.details??{}, device=state.device??{}, running=Boolean(state.running);
+  $("dot").classList.toggle("online",Boolean(s));
+  set("status",state.stopping?"Остановка…":state.status??"Связь с локальным сервером…");
+  $("start").disabled=running||pending;
+  $("stop").disabled=!running||state.stopping||pending;
+  $("address").disabled=running||pending;
+  $("csv").setAttribute("aria-disabled",String(!state.csv));
+  if(state.csv)$("csv").href="/history.csv";else $("csv").removeAttribute("href");
+  set("voltage",fmt(v,2,"В"));set("current",sign(a,2,"А"));set("soc",fmt(soc,0,"%"));
+  set("temp",fmt(temps?.length?Math.max(...temps):null,1,"°C"));
+  set("sensors",temps?.length>1?temps.map(t=>fmt(t,1,"°C")).join(" / "):"");
+  set("spread",fmt(s?.[3],0,"мВ"));set("count",count==null?"13 ожидается":count===13?"13S":count+"S · ожидалось 13S");
+  updateGroups(s?.[2]??[],s?.[5]??[],s?.[6]??[],d.balance??0);
+  set("load",!s?"Ожидание телеметрии":s[4]!=null?"Нагрузка · просадка батареи "+sign(s[4]/1000,2,"В"):s[9]?"Нагрузка · нет замеров в покое":"Порог обнаружения нагрузки: 3 А разряда");
+  const facts=[
+    ["Устройство",d.name??device.name],["BLE-адрес",d.address??device.address],
+    ["Радиосигнал при поиске",fmt(device.rssi,0,"дБм")],
+    ["Канал BLE",device.gatt?"Открыт":device.address?"Последнее обнаружение":"—"],
+    ["Версия прошивки",d.firmware],["Циклы",d.cycles],
+    ["Остаток заряда",fmt(d.remaining,2,"А·ч")],["Паспортная ёмкость",fmt(d.capacity,2,"А·ч")],
+    ["Зарядный MOSFET",s?(mos&1?"Включён":"Выключен"):null],["Разрядный MOSFET",s?(mos&2?"Включён":"Выключен"):null],
+    ["Защиты",s?(mask?d.protection:"Активных нет"):null],["Частота опроса",fmt(s?.[7],1,"зам./с")],
+    ["Интервал между кадрами",fmt(s?.[8],0,"мс")],["CSV",state.csv],
+  ];
+  $("facts").replaceChildren(...facts.map(([label,value])=>{
+    const div=document.createElement("div"),dt=document.createElement("dt"),dd=document.createElement("dd");
+    dt.textContent=label;dd.textContent=value??"—";div.append(dt,dd);return div;
+  }));
+  const events=state.events?.length?[...state.events].reverse():["Событий пока нет"];
+  const signature=events.join("\n");
+  if(signature!==shownEvents){
+    shownEvents=signature;
+    $("events").replaceChildren(...events.map(event=>{const li=document.createElement("li");li.textContent=event;return li}));
+  }
+}
+function draw(){
+  const range=Number($("range").value), last=points.findLast(p=>p!==null)?.[0]??0;
+  const data=points.filter(p=>p===null||p[0]>=last-range);
+  const sensorCount=Math.max(0,...data.map(p=>p?.[1][6].length??0));
+  const specs=[
+    ["Батарея, В",[p=>p[1][0]]],["Ток, А",[p=>p[1][1]]],
+    ["Температура, °C",Array.from({length:sensorCount},(_,i)=>p=>p[1][6][i])],
+    ["Разброс, мВ",[p=>p[3]]],
+    selected===null?["Мин. и макс. напряжение групп, В",[p=>Math.min(...p[2])/1000,p=>Math.max(...p[2])/1000]]:
+      ["Группа №"+(selected+1)+", В",[p=>p[2][selected]/1000]],
+  ];
+  set("past","−"+range+" с");
+  plots.forEach((canvas,index)=>{
+    const w=canvas.clientWidth,h=canvas.clientHeight,ratio=window.devicePixelRatio||1;
+    if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio)}
+    const ctx=canvas.getContext("2d");ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
+    const [title,gets]=specs[index], lines=gets.map(get=>data.map(p=>p===null?null:[p[0],get(p)]));
+    const values=lines.flat().map(p=>p?.[1]).filter(Number.isFinite);
+    const left=64,right=w-9,top=27,bottom=h-11;
+    ctx.font="14px Segoe UI";ctx.fillStyle="#edf3f4";ctx.fillText(title,left,17);
+    ctx.strokeStyle="#30434d";
+    for(let i=0;i<=4;i++){const x=left+(right-left)*i/4;ctx.beginPath();ctx.moveTo(x,top);ctx.lineTo(x,bottom);ctx.stroke()}
+    if(!values.length){ctx.fillStyle="#a6bbc3";ctx.fillText("Нет данных",left+12,55);return}
+    const min=Math.min(...values),max=Math.max(...values),pad=Math.max(.005,(max-min)*.09);
+    const low=min-pad,high=max+pad;
+    ctx.font="13px Consolas";ctx.fillStyle="#a6bbc3";
+    [high,(low+high)/2,low].forEach((value,i)=>{
+      const y=top+(bottom-top)*i/2;ctx.fillText(value.toFixed(high-low<1?3:1),3,y+4);
+      ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(right,y);ctx.stroke();
+    });
+    lines.forEach((line,i)=>{
+      const color=["#83e3be","#ffd08c","#92ccff","#eea9d9"][i%4];
+      ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=1.5;ctx.beginPath();
+      let connected=false;
+      line.forEach(p=>{
+        if(!p||!Number.isFinite(p[1])){connected=false;return}
+        const x=right-(last-p[0])*(right-left)/range,y=bottom-(p[1]-low)*(bottom-top)/(high-low);
+        if(connected)ctx.lineTo(x,y);else{ctx.moveTo(x,y);ctx.fillRect(x-1,y-1,2,2);connected=true}
+      });
+      ctx.stroke();
+    });
+  });
+}
+function showError(message){set("error",message);$("error").hidden=!message}
+async function control(action){
+  if(pending)return;
+  pending=true;formError="";showError("");render();
+  try{
+    const r=await fetch("/api/"+action,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({address:action==="start"?$("address").value:""})});
+    if(!r.ok)throw Error((await r.json()).error);
+    if(action==="start"){points=[];selected=null;state.running=true}
+    else state.stopping=true;
+  }catch(e){formError=e.message;showError(formError)}
+  finally{pending=false;render()}
+}
+$("controls").onsubmit=e=>{e.preventDefault();control("start")};
+$("stop").onclick=()=>control("stop");
+$("range").onchange=draw;
+new ResizeObserver(draw).observe(plots[0]);
+async function refresh(){
+  try{
+    const r=await fetch("/api/state?after="+sequence,{cache:"no-store"});
+    if(!r.ok)throw Error();
+    const next=await r.json();
+    if(next.sequence<sequence){points=[];sequence=0;return}
+    if(next.points.length&&next.points[0][0]>sequence+1)points=[];
+    for(const [id,point] of next.points){
+      if(point&&points.findLast(p=>p!==null)?.[0]>point[0])points=[];
+      points.push(point);sequence=id;
+    }
+    points=points.slice(-2400);
+    state=next;showError(formError);render();draw();
+  }catch{
+    state={status:"Локальный сервер недоступен",running:true,stopping:true};render();
+    showError("Проверьте, запущен ли локальный сервер мониторинга.");
+  }finally{window.setTimeout(refresh,350)}
+}
+render();refresh();
+</script>
+</html>
