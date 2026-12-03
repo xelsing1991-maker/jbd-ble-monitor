@@ -129,7 +129,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if file is None:
                     raise FileNotFoundError
-                self.respond(file.read_bytes(), "text/csv; charset=utf-8", filename=file.name)
+                data = file.read_bytes()
+                complete_rows = data[:data.rfind(b"\n") + 1]
+                self.respond(complete_rows, "text/csv; charset=utf-8", filename=file.name)
             except FileNotFoundError:
                 self.send_error(404)
         else:

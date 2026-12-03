@@ -113,20 +113,26 @@ class LoadAnalysis:
         self.idle = deque(maxlen=64)
         self.baseline = None
         self.active = False
-        self.peaks = []
         self.pack_peak = 0
         self.current_peak = 0
+        self.samples = 0
+        self.min_voltage = None
+        self.max_spread = 0
+        self.peak_group = None
         self.count = None
 
     def finish(self, reason):
         if not self.active:
             return ""
         self.active = False
-        if not self.peaks:
-            return f"{reason}. Пиковый разряд {self.current_peak:.1f} А, базы покоя нет"
-        top = max(range(len(self.peaks)), key=self.peaks.__getitem__)
-        return (f"{reason}. Пиковый разряд {self.current_peak:.1f} А, просадка батареи "
-                f"{self.pack_peak / 1000:.2f} В, группа №{top + 1}: {self.peaks[top]} мВ")
+        summary = (f"{reason}. Пиковый разряд {self.current_peak:.2f} А, минимум батареи "
+                   f"{self.min_voltage:.2f} В, макс. разброс {self.max_spread} мВ. "
+                   f"Замеров под нагрузкой: {self.samples}")
+        if self.peak_group is None:
+            return f"{summary}. Базы покоя нет"
+        index, drop, excess = self.peak_group
+        return (f"{summary}. Просадка батареи до {self.pack_peak / 1000:.2f} В. "
+                f"Группа №{index}: {drop} мВ, {excess:+g} мВ к медиане в том же замере")
 
     def update(self, t, volts, current, cells):
         events = []
@@ -139,9 +145,12 @@ class LoadAnalysis:
             if current <= -3:
                 self.active = True
                 self.baseline = None
-                self.peaks = []
                 self.pack_peak = 0
                 self.current_peak = 0
+                self.samples = 0
+                self.min_voltage = volts
+                self.max_spread = 0
+                self.peak_group = None
                 if len(self.idle) >= 3:
                     self.baseline = tuple(statistics.median(values) for values in
                                           zip(*(row[1] for row in self.idle)))
@@ -156,15 +165,18 @@ class LoadAnalysis:
         if not self.active:
             return None, (), (), events
         self.current_peak = max(self.current_peak, -current)
+        self.samples += 1
+        self.min_voltage = min(self.min_voltage, volts)
+        self.max_spread = max(self.max_spread, max(cells) - min(cells))
         if self.baseline is None:
             return None, (), (), events
         pack = round(self.baseline[0] - volts * 1000)
         drops = tuple(round(before - now) for before, now in zip(self.baseline[1:], cells))
         median = statistics.median(drops)
         suspects = tuple(i + 1 for i, drop in enumerate(drops) if drop >= 50 and drop - median >= 40)
-        self.peaks = [max(0, drop) for drop in drops] if not self.peaks else [
-            max(peak, drop) for peak, drop in zip(self.peaks, drops)
-        ]
+        top = max(range(len(drops)), key=drops.__getitem__)
+        if self.peak_group is None or drops[top] > self.peak_group[1]:
+            self.peak_group = (top + 1, drops[top], drops[top] - median)
         self.pack_peak = max(self.pack_peak, pack)
         return pack, drops, suspects, events
 
@@ -178,6 +190,7 @@ async def monitor(send, address, *, extended=False):
               "просадка_батареи_мВ", "группы_к_проверке"]
     header += [f"группа_{n}_мВ" for n in range(1, 33)]
     header += [f"просадка_{n}_мВ" for n in range(1, 33)]
+    header += ["интервал_между_кадрами_мс", "частота_опроса_Гц"]
     origin = time.monotonic()
     selected = address
     previous = None
@@ -275,6 +288,7 @@ async def monitor(send, address, *, extended=False):
                                                      f"{len(raw_cells)} байт напряжений")
                                 cells = struct.unpack(f">{count}H", raw_cells)
                                 t = time.monotonic()
+                                frame_delay = (t - basic_t) * 1000
                                 rate.append(t)
                                 hz = (len(rate) - 1) / (t - rate[0]) if len(rate) > 1 else 0
                                 spread = max(cells) - min(cells)
@@ -290,6 +304,7 @@ async def monitor(send, address, *, extended=False):
                                     stamp.isoformat(timespec="milliseconds"), selected, "замер", "",
                                     *fields, spread, pack, "|".join(map(str, suspects)),
                                     *cells, *[""] * (32 - count), *drops, *[""] * (32 - len(drops)),
+                                    round(frame_delay, 1), round(hz, 2),
                                 ])
                                 if t - last_flush >= 1:
                                     file.flush()
@@ -310,7 +325,7 @@ async def monitor(send, address, *, extended=False):
                                         "protection": protection_text(mask),
                                     })
                                 send("sample", (t - origin, info, cells, spread, pack, drops, suspects,
-                                                hz, (t - basic_t) * 1000, analysis.active))
+                                                hz, frame_delay, analysis.active))
                             raise OSError("Соединение Bluetooth разорвано")
                     except asyncio.CancelledError:
                         summary = analysis.finish("Наблюдение завершено")
