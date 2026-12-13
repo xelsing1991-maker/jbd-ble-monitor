@@ -7,17 +7,19 @@ $app = Join-Path $PSScriptRoot $(if ($Web) { 'web.py' } else { 'app.py' })
 
 try {
     if (-not (Test-Path -LiteralPath $venvPython)) {
-        if (Get-Command py.exe -ErrorAction SilentlyContinue) {
-            $launcher = 'py.exe'
-            $pythonFlags = @('-3')
-        } elseif (Get-Command python.exe -ErrorAction SilentlyContinue) {
-            $launcher = 'python.exe'
+        $launcher = $null
+        foreach ($candidate in @('py.exe', 'python.exe')) {
+            $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+            if (-not $cmd) { continue }
             $pythonFlags = @()
-        } else {
-            throw 'Install Python 3.11 or newer with Tcl/Tk from python.org.'
+            if ($candidate -eq 'py.exe') { $pythonFlags = @('-3') }
+            & $cmd.Source @pythonFlags -c 'import sys, tkinter; raise SystemExit(sys.version_info < (3, 11))' 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $launcher = $cmd.Source
+                break
+            }
         }
-        & $launcher @pythonFlags -c 'import sys, tkinter; raise SystemExit(sys.version_info < (3, 11))'
-        if ($LASTEXITCODE -ne 0) { throw 'Python 3.11 or newer with Tcl/Tk is required.' }
+        if (-not $launcher) { throw 'Install Python 3.11 or newer with Tcl/Tk from python.org.' }
         & $launcher @pythonFlags -m venv (Join-Path $PSScriptRoot '.venv')
         if ($LASTEXITCODE -ne 0) { throw 'Could not create .venv.' }
     }

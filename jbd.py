@@ -6,12 +6,17 @@ import statistics
 import struct
 import time
 from collections import deque
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakBluetoothNotAvailableError
+from bleak.exc import BleakError
 from bleak.uuids import normalize_uuid_str
 
+from charge import ChargeTracker, MAX_STEP_S, START_A
+from diagnostics import EXTRA, decode_extra, production_date
 
 MODEL = "SP14S004P14S30A"
 EXPECTED_CELLS = 13
@@ -19,6 +24,9 @@ SERVICE, NOTIFY, REQUEST = map(normalize_uuid_str, ("ff00", "ff01", "ff02"))
 READ = {
     3: bytes.fromhex("DD A5 03 00 FF FD 77"),
     4: bytes.fromhex("DD A5 04 00 FF FC 77"),
+    5: bytes.fromhex("DD A5 05 00 FF FB 77"),
+    0xAA: bytes.fromhex("DD A5 AA 00 FF 56 77"),
+    0xA0: bytes.fromhex("DD A5 A0 00 FF 60 77"),
 }
 PROTECTIONS = (
     "перенапряжение группы", "низкое напряжение группы",
@@ -26,7 +34,7 @@ PROTECTIONS = (
     "перегрев при заряде", "переохлаждение при заряде",
     "перегрев при разряде", "переохлаждение при разряде",
     "сверхток заряда", "сверхток разряда", "короткое замыкание",
-    "ошибка измерительного чипа", "блокировка MOSFET", "тайм-аут заряда",
+    "ошибка измерительного чипа", "блокировка MOSFET", "бит защиты 13",
     "бит защиты 14", "бит защиты 15",
 )
 
@@ -93,6 +101,11 @@ class Link:
             self.pending = None
 
 
+def scale_factor(data):
+    offset = 23 + data[22] * 2
+    return 10 if data[20] & 0x80 or (len(data) > offset and data[offset] == 0x88) else 100
+
+
 def basic_info(data):
     if len(data) < 23:
         raise ValueError("Неполный кадр параметров BMS")
@@ -102,10 +115,49 @@ def basic_info(data):
         raise ValueError("Некорректное число групп или термодатчиков")
     volts, current = struct.unpack_from(">Hh", data)
     protection = struct.unpack_from(">H", data, 16)[0]
-    temperatures = tuple((raw - 2731) / 10 for (raw,) in struct.iter_unpack(">H", data[23:end])
-                         if raw not in (0, 0xFFFF))
-    divisor = 10 if len(data) > end and data[end] & 0x80 else 100
-    return volts / 100, current / divisor, data[19], data[20], protection, count, temperatures
+    temperatures = tuple(None if raw in (0, 0xFFFF) else (raw - 2731) / 10
+                         for (raw,) in struct.iter_unpack(">H", data[23:end]))
+    if volts in (0, 0xFFFF) or data[19] > 100:
+        raise ValueError("Недостоверное напряжение или процент заряда BMS")
+    return volts / 100, current / scale_factor(data), data[19], data[20], protection, count, temperatures
+
+
+def battery_details(data):
+    remaining, capacity, cycles = struct.unpack_from(">HHH", data, 4)
+    scale = scale_factor(data)
+    low, high = struct.unpack_from(">HH", data, 12)
+    date_word = int.from_bytes(data[10:12], "big")
+    tail = data[23 + data[22] * 2:]
+    return {
+        "remaining": remaining / scale, "capacity": capacity / scale, "cycles": cycles,
+        "production": production_date(date_word), "ntc_count": data[22],
+        "scale": scale, "extra_hex": tail.hex(" ").upper(),
+        "alarm_word": tail[1:3].hex().upper() if len(tail) >= 3 else None,
+        "cycle_word": f"{cycles:04X}",
+        "balance": (low | (high << 16)) & ((1 << data[21]) - 1),
+        "firmware": f"{data[18] >> 4}.{data[18] & 15}",
+    }
+
+
+async def probe(link, register):
+    """One bounded read per register per run, never enters configuration mode."""
+    try:
+        async with asyncio.timeout(0.9):
+            payload = await link.read(register)
+        return decode_extra(register, payload), "получено"
+    except TimeoutError:
+        return None, "нет ответа"
+    except (ValueError, BleakError, OSError):
+        return None, "нет данных"
+
+
+def cell_voltages(data, count):
+    if len(data) != count * 2:
+        raise ValueError(f"Кадры 0x03/0x04 расходятся: {count} групп, {len(data)} байт напряжений")
+    cells = struct.unpack(f">{count}H", data)
+    if any(v in (0, 0xFFFF) for v in cells):
+        raise ValueError("Получено отсутствующее или нулевое напряжение группы. Проверьте показания BMS")
+    return cells
 
 
 class LoadAnalysis:
@@ -156,11 +208,13 @@ class LoadAnalysis:
                                           zip(*(row[1] for row in self.idle)))
                 self.idle.clear()
                 events.append("Начало нагрузки" if self.baseline else "Начало нагрузки без базы покоя")
-            elif abs(current) <= 1:
+            elif current >= START_A:
+                self.idle.clear()
+            elif -1 <= current < START_A:
                 self.idle.append((t, (volts * 1000, *cells)))
         elif current >= -1:
             events.append(self.finish("Конец нагрузки"))
-            if abs(current) <= 1:
+            if current < START_A:
                 self.idle.append((t, (volts * 1000, *cells)))
         if not self.active:
             return None, (), (), events
@@ -191,10 +245,22 @@ async def monitor(send, address, *, extended=False):
     header += [f"группа_{n}_мВ" for n in range(1, 33)]
     header += [f"просадка_{n}_мВ" for n in range(1, 33)]
     header += ["интервал_между_кадрами_мс", "частота_опроса_Гц"]
+    header += ["мощность_Вт", "остаток_Ач", "ёмкость_Ач", "циклы", "балансировка_групп",
+               "сеанс_заряда", "режим_заряда", "заряд_с", "принято_Ач", "принято_Втч",
+               "пик_заряда_А", "пик_заряда_Вт", "пропуски_заряда"]
     origin = time.monotonic()
     selected = address
     previous = None
-    with path.open("x", encoding="utf-8-sig", newline="") as file:
+    tracker = ChargeTracker()
+    extra_queue = deque(EXTRA if extended else ())
+    identity = {}
+    probe_status = {f"{reg:02X}": "ожидание" for reg in extra_queue}
+    next_probe = origin
+    last_counter_read = None
+    last_balance_log = -60.
+    header += ["прошивка", "дата_производства", "сумма_групп_мВ", "разность_с_батареей_мВ",
+               "мин_группы_мВ", "макс_группы_мВ", "медиана_мВ", "баланс_маска", "хвост_03_hex"]
+    with path.open("x", encoding="utf-8-sig", newline="") as file, ExitStack() as cleanup:
         writer = csv.writer(file, delimiter=";")
         writer.writerow(header)
         file.flush()
@@ -208,6 +274,12 @@ async def monitor(send, address, *, extended=False):
             file.flush()
             send("event", f"{stamp:%H:%M:%S.%f}"[:-3] + "  " + message)
 
+        def finish_charge():
+            summary = tracker.finish("Наблюдение за зарядкой остановлено")
+            if summary:
+                event(summary)
+
+        cleanup.callback(finish_charge)
         while True:
             analysis = LoadAnalysis()
             try:
@@ -247,15 +319,15 @@ async def monitor(send, address, *, extended=False):
                             if extended:
                                 send("device", {"name": dev.name, "address": dev.address, "rssi": rssi,
                                                 "gatt": True})
-                                send("status", "BLE подключён. Читаю телеметрию BMS…")
-                                await asyncio.sleep(0.25)
+                            send("status", "BLE подключён. Читаю телеметрию BMS…")
+                            await asyncio.sleep(0.25)
                             rate = deque(maxlen=21)
                             last_suspects = ()
                             while client.is_connected:
                                 try:
                                     raw_info = await link.read(3)
                                 except TimeoutError:
-                                    if validated or not extended or link.response or "write" not in tx.properties:
+                                    if validated or link.response or "write" not in tx.properties:
                                         raise
                                     link.response = True
                                     raw_info = await link.read(3)
@@ -264,13 +336,16 @@ async def monitor(send, address, *, extended=False):
                                 basic_t = time.monotonic()
                                 volts, current, soc, mos, mask, count, temperatures = info
                                 fields = (volts, current, soc, hex(mos), f"0x{mask:04X}",
-                                          "|".join(map(str, temperatures)), count)
+                                          "|".join("" if temp is None else str(temp) for temp in temperatures), count)
                                 if not validated:
                                     validated = True
                                     selected = dev.address.upper()
                                     send("status", f"Подключено · {dev.name or selected} · только чтение")
                                     event(f"Подключение к {selected}. BMS сообщает {count} групп")
-                                old_mask, old_mos = previous if previous is not None else (0, mos)
+                                details = battery_details(raw_info)
+                                balance = details["balance"]
+                                groups = "|".join(str(i + 1) for i in range(count) if balance & (1 << i))
+                                old_mask, old_mos, old_balance = previous if previous is not None else (0, mos, 0)
                                 if mask & ~old_mask:
                                     text = "Активна при первом чтении" if previous is None else "Обнаружена защита"
                                     event(f"{text}: {protection_text(mask & ~old_mask)}", fields, stamp)
@@ -280,19 +355,35 @@ async def monitor(send, address, *, extended=False):
                                 if (old_mos ^ mos) & 2:
                                     event("Разрядный MOSFET " + ("включён" if mos & 2 else "выключен"),
                                           fields, stamp)
-                                previous = mask, mos
+                                if (old_mos ^ mos) & 1:
+                                    event("Зарядный MOSFET " + ("включён" if mos & 1 else "выключен"),
+                                          fields, stamp)
+                                if old_balance != balance and basic_t - last_balance_log >= 60:
+                                    event("Балансировка групп " + groups.replace("|", ", ") if balance
+                                          else "Балансировка выключена", fields, stamp)
+                                    last_balance_log = basic_t
+                                previous = mask, mos, balance
 
                                 raw_cells = await link.read(4)
-                                if len(raw_cells) != count * 2:
-                                    raise ValueError(f"Кадры 0x03/0x04 расходятся: {count} групп, "
-                                                     f"{len(raw_cells)} байт напряжений")
-                                cells = struct.unpack(f">{count}H", raw_cells)
+                                cells = cell_voltages(raw_cells, count)
                                 t = time.monotonic()
                                 frame_delay = (t - basic_t) * 1000
+                                if rate and t - rate[-1] > MAX_STEP_S:
+                                    summary = analysis.finish("Пауза в замерах под нагрузкой")
+                                    if summary:
+                                        event(summary)
+                                    analysis = LoadAnalysis()
+                                    rate.clear()
+                                    send("gap", None)
                                 rate.append(t)
                                 hz = (len(rate) - 1) / (t - rate[0]) if len(rate) > 1 else 0
                                 spread = max(cells) - min(cells)
                                 pack, drops, suspects, events = analysis.update(t, volts, current, cells)
+                                charge, changes = tracker.update(
+                                    basic_t, volts, current, soc, cells, details["remaining"], details["capacity"],
+                                    blocked=bool(mask) or not (mos & 1),
+                                )
+                                events.extend(changes)
                                 if suspects and suspects != last_suspects:
                                     events.append("Проверить группы " + ", ".join(
                                         f"№{i} ({drops[i - 1]} мВ)" for i in suspects
@@ -305,27 +396,43 @@ async def monitor(send, address, *, extended=False):
                                     *fields, spread, pack, "|".join(map(str, suspects)),
                                     *cells, *[""] * (32 - count), *drops, *[""] * (32 - len(drops)),
                                     round(frame_delay, 1), round(hz, 2),
+                                    round(volts * current, 2), details["remaining"], details["capacity"],
+                                    details["cycles"], groups,
+                                    *((charge or {}).get(key) for key in
+                                      ("number", "status", "seconds", "ah", "wh", "peak_a", "peak_w", "gaps")),
+                                    details["firmware"], details["production"], sum(cells),
+                                    sum(cells) - round(volts * 1000), min(cells), max(cells),
+                                    statistics.median(cells), hex(balance), details["extra_hex"],
                                 ])
                                 if t - last_flush >= 1:
                                     file.flush()
                                     last_flush = t
-                                if extended:
-                                    remaining, capacity, cycles = struct.unpack_from(">HHH", raw_info, 4)
-                                    scale_index = 23 + raw_info[22] * 2
-                                    scale = 10 if len(raw_info) > scale_index and raw_info[scale_index] & 128 else 100
-                                    balance_low, balance_high = struct.unpack_from(">HH", raw_info, 12)
-                                    send("details", {
-                                        "address": selected,
-                                        "name": dev.name or selected,
-                                        "remaining": remaining / scale,
-                                        "capacity": capacity / scale,
-                                        "cycles": cycles,
-                                        "balance": balance_low | (balance_high << 16),
-                                        "firmware": f"{raw_info[18] >> 4}.{raw_info[18] & 15}",
-                                        "protection": protection_text(mask),
-                                    })
-                                send("sample", (t - origin, info, cells, spread, pack, drops, suspects,
-                                                hz, frame_delay, analysis.active))
+                                details.update(address=selected, name=dev.name or selected,
+                                               protection=protection_text(mask), timestamp=stamp.isoformat(),
+                                               probe_status=probe_status.copy(), **identity)
+                                sample = (t - origin, info, cells, spread, pack, drops, suspects,
+                                          hz, frame_delay, analysis.active)
+                                send("reading", (sample, details, charge))
+                                if last_counter_read is not None and t - last_counter_read >= 300:
+                                    extra_queue.append(0xAA)
+                                    last_counter_read = None
+                                if extra_queue and current > -1 and t >= next_probe and not mask:
+                                    register = extra_queue.popleft()
+                                    name = EXTRA[register]
+                                    result, status = await probe(link, register)
+                                    probe_status[f"{register:02X}"] = status
+                                    if result is not None:
+                                        identity[name] = result
+                                        if register == 0xAA:
+                                            last_counter_read = t
+                                            identity["counter_time"] = stamp.strftime("%H:%M:%S")
+                                    else:
+                                        identity.pop(name, None)
+                                    next_probe = time.monotonic() + 2
+                                    event(f"Чтение 0x{register:02X} · {status}")
+                                if charge and charge["status"] == "charging":
+                                    # Limit multi-hour CSV volume. Resume fast sampling at the first pause.
+                                    await asyncio.sleep(max(0, 1 - (time.monotonic() - basic_t)))
                             raise OSError("Соединение Bluetooth разорвано")
                     except asyncio.CancelledError:
                         summary = analysis.finish("Наблюдение завершено")
@@ -339,6 +446,7 @@ async def monitor(send, address, *, extended=False):
                         if isinstance(exc, OSError) and not validated and exc.errno in (13, 28):
                             raise
                         if validated:
+                            tracker.disconnect()
                             summary = analysis.finish("Связь потеряна во время нагрузки")
                             if summary:
                                 event(summary)
@@ -348,6 +456,9 @@ async def monitor(send, address, *, extended=False):
                 await asyncio.sleep(1)
             except asyncio.CancelledError:
                 raise
+            except BleakBluetoothNotAvailableError as exc:
+                send("status", f"Bluetooth недоступен ({exc.reason.name}). Проверьте адаптер и доступ BLE…")
+                await asyncio.sleep(5)
             except OSError as exc:
                 if exc.errno in (13, 28):
                     raise

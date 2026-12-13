@@ -3,6 +3,7 @@ import os
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 from collections import deque
 from tkinter import ttk, messagebox
@@ -18,11 +19,14 @@ class App:
         self.messages = queue.SimpleQueue()
         self.history = deque(maxlen=2400)
         self.sample = None
+        self.charge = None
+        self.details = {}
+        self.last_at = None
         self.path = None
         self.closing = False
         root.title(f"Диагностика JBD · {MODEL}")
-        root.geometry("1210x780")
-        root.minsize(970, 680)
+        root.geometry("1210x820")
+        root.minsize(970, 720)
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style()
         style.theme_use("clam")
@@ -45,6 +49,8 @@ class App:
         self.status.pack(anchor="w", pady=(8, 2))
         self.summary = ttk.Label(panel, text="Ожидание данных BMS", style="Summary.TLabel")
         self.summary.pack(anchor="w")
+        self.charging = ttk.Label(panel, font=("Segoe UI", 11, "bold"), foreground="#155c4a")
+        self.charging.pack(anchor="w")
         self.detail = ttk.Label(panel)
         self.detail.pack(anchor="w", pady=(2, 8))
         body = ttk.Frame(panel)
@@ -68,7 +74,7 @@ class App:
         self.cells.bind("<<TreeviewSelect>>", lambda _: self.draw())
         self.load = ttk.Label(left, width=44, wraplength=325)
         self.load.pack(anchor="w", pady=8)
-        ttk.Label(left, text="Нагрузка от 3 А, покой до 1 А по модулю.\n"
+        ttk.Label(left, text="Нагрузка от 3 А разряда.\n"
                             "Оставьте несколько секунд покоя перед\n"
                             "стартом для расчёта просадок.").pack(anchor="w")
         self.chart = tk.Canvas(body, background="#101b2b", highlightthickness=0)
@@ -93,6 +99,8 @@ class App:
             return
         self.history.clear()
         self.sample = None
+        self.charge = None
+        self.details = {}
         self.clear_sample("Ожидание данных BMS")
         self.log.delete(0, "end")
         self.cancel.clear()
@@ -140,6 +148,7 @@ class App:
 
     def clear_sample(self, text):
         self.summary.config(text=text)
+        self.charging.config(text="")
         self.detail.config(text="")
         self.load.config(text="")
         rows = self.cells.get_children()
@@ -155,14 +164,17 @@ class App:
                 kind, value = self.messages.get_nowait()
             except queue.Empty:
                 break
-            if kind == "sample":
+            if kind == "reading":
+                value, self.details, self.charge = value
+                self.last_at = time.monotonic()
                 self.sample = value
                 self.history.append(value)
                 while self.history and (self.history[0] is None or value[0] - self.history[0][0] > 60):
                     self.history.popleft()
-            elif kind == "status":
-                self.status.config(text=value)
-                if not value.startswith("Подключено"):
+            elif kind in ("status", "gap"):
+                if kind == "status":
+                    self.status.config(text=value)
+                if kind == "gap" or not value.startswith("Подключено"):
                     if self.sample is not None:
                         self.history.append(None)
                         self.sample = None
@@ -179,6 +191,10 @@ class App:
                 self.address.config(state="normal")
                 self.start_button.config(state="normal")
                 self.stop_button.config(state="disabled")
+        if self.sample and time.monotonic() - self.last_at > 4:
+            self.sample = None
+            self.history.append(None)
+            self.clear_sample("Нет свежих данных BMS")
         if self.sample:
             self.show_sample()
         self.draw()
@@ -187,18 +203,32 @@ class App:
     def show_sample(self):
         _, info, cells, spread, pack, drops, suspects, hz, delay, active = self.sample
         voltage, current, charge, mos, mask, count, temps = info
-        temp = " / ".join(f"{value:.1f}" for value in temps) + " °C" if temps else "—"
-        self.summary.config(text=f"{voltage:.2f} В     {current:+.2f} А     {charge}%     "
+        temp = " / ".join("—" if value is None else f"{value:.1f}" for value in temps) + " °C" if temps else "—"
+        self.summary.config(text=f"{voltage:.2f} В     {current:+.2f} А     {voltage * current:+.1f} Вт     {charge}%     "
                                  f"{temp}     Разброс {spread} мВ")
+        stat = self.charge
+        if stat:
+            mode = {"charging": "Зарядка", "paused": "Пауза", "ended": "Прошлый заряд"}[stat["status"]]
+            minutes = stat["eta"].get("100")
+            eta = f" · до 100% ≈ {minutes // 60} ч {minutes % 60:02d} мин при текущем токе" if minutes else ""
+            self.charging.config(text=f"{mode} №{stat['number']} · {stat['seconds'] // 60} мин · "
+                                      f"+{stat['ah']:.3f} А·ч · {stat['wh']:.1f} Вт·ч · "
+                                      f"пик {stat['peak_a']:.2f} А{eta}")
+        else:
+            self.charging.config(text="")
         state = "вкл." if mos & 2 else "выкл."
         mismatch = f" | BMS сообщает {count}S, ожидалось {EXPECTED_CELLS}S" if count != EXPECTED_CELLS else ""
         protection = protection_text(mask) or "активных защит нет"
-        self.detail.config(text=f"{hz:.1f} зам./с · кадры +{delay:.0f} мс · Разряд {state} · "
+        charge_mos = "вкл." if mos & 1 else "выкл."
+        self.detail.config(text=f"{hz:.1f} зам./с · кадры +{delay:.0f} мс · Заряд {charge_mos} · Разряд {state} · "
                                 f"{protection}{mismatch}", wraplength=max(900, self.root.winfo_width() - 40))
         if pack is not None:
             load = f"Под нагрузкой · просадка батареи {pack / 1000:+.2f} В"
         elif active:
             load = "Под нагрузкой · нет базы покоя"
+        elif current >= 0.1:
+            load = (f"Минимум №{cells.index(min(cells)) + 1} · максимум №{cells.index(max(cells)) + 1}"
+                    if spread else "Напряжения групп одинаковы")
         else:
             load = "Ожидание нагрузки"
         self.load.config(text=load)
@@ -208,8 +238,12 @@ class App:
             if index <= count:
                 mv = cells[index - 1]
                 drop = f"{drops[index - 1]:+d}" if drops else "—"
-                tag = "suspect" if index in suspects else "low" if mv == lowest else ""
+                tag = "suspect" if index in suspects else "low" if spread and mv == lowest else ""
                 label = {"suspect": "Проверить", "low": "Минимум", "": ""}[tag]
+                if spread and not tag and mv == max(cells):
+                    label = "Максимум"
+                if self.details.get("balance", 0) & (1 << (index - 1)):
+                    label = (label + " · Б" if label else "Баланс")
                 values = (index, f"{mv / 1000:.3f}", drop, label)
             else:
                 tag, values = "", (index, "—", "—", "")

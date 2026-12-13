@@ -3,42 +3,82 @@ import asyncio
 import json
 import re
 import threading
+import time
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from jbd import MODEL, monitor
+from jbd import MODEL, PROTECTIONS, monitor
+from diagnostics import Session
+from recording import running_monitor, follow_log
+
+
+def page_html(snapshot=None):
+    root = Path(__file__).parent
+    page = (root / "monitor.html").read_text(encoding="utf-8")
+    page = page.replace("/*DASHBOARD_CSS*/", (root / "dashboard.css").read_text(encoding="utf-8"))
+    page = page.replace("/*DASHBOARD_JS*/", (root / "dashboard.js").read_text(encoding="utf-8"))
+    if snapshot is not None:
+        payload = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
+        page = page.replace('type="application/json">null', 'type="application/json">' + payload)
+    return page.encode("utf-8")
+
+
+def complete_length(stream):
+    """Freeze a download at the last complete CSV line, even if logging continues."""
+    end = stream.seek(0, 2)
+    while end:
+        start = max(0, end - 8192)
+        stream.seek(start)
+        pos = stream.read(end - start).rfind(b"\n")
+        if pos >= 0:
+            return start + pos + 1
+        end = start
+    return 0
 
 
 class Monitoring:
     def __init__(self):
         self.lock = threading.Lock()
-        self.state = {"status": "Остановлено", "running": False, "model": MODEL}
+        self.state = {"status": "Остановлено", "running": False, "model": MODEL,
+                      "protocol": 2, "protections": PROTECTIONS}
+        self.session = Session()
         self.samples = deque(maxlen=2400)
-        self.events = deque(maxlen=120)
+        self.trend = deque(maxlen=4321)
+        self.last_at = None
+        self.events = deque(maxlen=300)
         self.sequence = 0
         self.file = None
         self.cancel = threading.Event()
 
     def send(self, kind, value):
         with self.lock:
-            if kind == "sample":
+            if kind == "reading":
+                sample, details, charge = value
                 self.sequence += 1
-                self.samples.append((self.sequence, value))
-                self.state["sample"] = value
+                self.last_at = time.monotonic() - details.get("log_age", 0)
+                self.samples.append((self.sequence, sample))
+                if not self.trend or self.trend[-1][1] is None or sample[0] - self.trend[-1][1][0] >= 10:
+                    self.trend.append((self.sequence, sample))
+                self.state.update(sample=sample, details=details, charge=charge)
+                self.state["stats"] = self.session.update(sample, details)
             elif kind == "event":
                 self.events.append(value)
             elif kind == "file":
                 self.file = value
                 self.state["csv"] = value.name
-            elif kind == "status":
-                self.state["status"] = value
-                if not value.startswith("Подключено"):
+            elif kind in ("status", "gap"):
+                if kind == "status":
+                    self.state["status"] = value
+                if kind == "gap" or not value.startswith("Подключено"):
                     if self.state.pop("sample", None) is not None:
+                        self.session.gap()
                         self.sequence += 1
                         self.samples.append((self.sequence, None))
+                        self.trend.append((self.sequence, None))
                     self.state.pop("details", None)
+                    self.last_at = None
             else:
                 self.state[kind] = value
 
@@ -50,12 +90,20 @@ class Monitoring:
             self.state.update(running=True, stopping=False, status="Запуск поиска…")
             self.state.pop("csv", None)
             self.state.pop("device", None)
+            self.state.pop("charge", None)
+            self.state.pop("sample", None)
+            self.state.pop("details", None)
+            self.session = Session()
+            self.state.pop("stats", None)
+            self.last_at = None
             self.file = None
             self.samples.clear()
+            self.trend.clear()
             self.sequence += 1
             self.samples.append((self.sequence, None))
             self.events.clear()
-        threading.Thread(target=self.run, args=(address,), daemon=True).start()
+        self.thread = threading.Thread(target=self.run, args=(address,), daemon=True)
+        self.thread.start()
         return True
 
     def stop(self):
@@ -86,26 +134,36 @@ class Monitoring:
 
     def snapshot(self, after):
         with self.lock:
-            return {
+            elapsed = None if self.last_at is None else time.monotonic() - self.last_at
+            data = {
                 **self.state,
                 "events": list(self.events),
                 "points": [point for point in self.samples if point[0] > after],
+                "trend": [point for point in self.trend if point[0] > after]
+                         if self.trend and self.trend[-1][0] > after else [],
                 "sequence": self.sequence,
+                "age": round(elapsed, 1) if elapsed is not None else None,
             }
+            if elapsed is not None and elapsed > 4:
+                data.update(sample=None, details=None, status="Нет свежих данных BMS. Ожидание ответа…")
+            return data
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def respond(self, data, kind, code=200, filename=None):
+    def headers_for(self, size, kind, code=200, filename=None):
         self.send_response(code)
         self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.end_headers()
+
+    def respond(self, data, kind, code=200):
+        self.headers_for(len(data), kind, code)
         self.wfile.write(data)
 
     def json_response(self, value, code=200):
@@ -120,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         if self.path == "/":
-            self.respond(self.server.page, "text/html; charset=utf-8")
+            self.respond(page_html(), "text/html; charset=utf-8")
         elif match := re.fullmatch(r"/api/state(?:\?after=(\d{1,18}))?", self.path):
             self.json_response(self.server.monitoring.snapshot(int(match[1] or 0)))
         elif self.path == "/history.csv":
@@ -129,15 +187,27 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if file is None:
                     raise FileNotFoundError
-                data = file.read_bytes()
-                complete_rows = data[:data.rfind(b"\n") + 1]
-                self.respond(complete_rows, "text/csv; charset=utf-8", filename=file.name)
+                with file.open("rb") as stream:
+                    left = complete_length(stream)
+                    stream.seek(0)
+                    self.headers_for(left, "text/csv; charset=utf-8", filename=file.name)
+                    while left:
+                        chunk = stream.read(min(left, 65536))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
             except FileNotFoundError:
                 self.send_error(404)
+            except ConnectionError:
+                pass
         else:
             self.send_error(404)
 
     def do_POST(self):
+        if self.server.monitoring.state.get("mirror"):
+            self.json_response({"error": "Управление доступно в основном окне JBD."}, 409)
+            return
         if (not self.local_host() or self.headers.get("Origin") != f"http://{self.headers.get('Host')}"
                 or self.headers.get_content_type() != "application/json"):
             self.send_error(403)
@@ -170,12 +240,33 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.page = Path(__file__).with_name("monitor.html").read_bytes()
-        server.monitoring = Monitoring()
-        server.monitoring.start("")
+    # Check before binding: Windows can allow two SO_REUSEADDR listeners on a port.
+    source = running_monitor(args.port) if args.port else None
+    if source:
+        if source.get("protocol") == 2 or not source["running"]:
+            if args.open:
+                webbrowser.open(f"http://127.0.0.1:{args.port}/")
+            raise SystemExit(0)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    else:
+        httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    with httpd as server:
+        m = server.monitoring = Monitoring()
+        if source:
+            m.state.update(mirror=True, running=True, status="Чтение журнала активной BMS…",
+                           device=source.get("device"))
+            m.thread = threading.Thread(target=follow_log, args=(m, source), daemon=True)
+            m.thread.start()
+        else:
+            m.start("")
         url = f"http://127.0.0.1:{server.server_port}/"
         print(url, flush=True)
         if args.open:
             threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.monitoring.stop()
+            server.monitoring.thread.join(timeout=5)
