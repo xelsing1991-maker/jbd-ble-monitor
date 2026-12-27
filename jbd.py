@@ -1,6 +1,5 @@
 import asyncio
 import csv
-import os
 import re
 import statistics
 import struct
@@ -8,7 +7,6 @@ import time
 from collections import deque
 from contextlib import ExitStack
 from datetime import datetime
-from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakBluetoothNotAvailableError
@@ -16,9 +14,8 @@ from bleak.exc import BleakError
 from bleak.uuids import normalize_uuid_str
 
 from charge import ChargeTracker, MAX_STEP_S, START_A
-from diagnostics import EXTRA, decode_extra, production_date
+from diagnostics import EXTRA, MODEL, PROTECTIONS, decode_extra, history_dir, production_date, protection_text
 
-MODEL = "SP14S004P14S30A"
 EXPECTED_CELLS = 13
 SERVICE, NOTIFY, REQUEST = map(normalize_uuid_str, ("ff00", "ff01", "ff02"))
 READ = {
@@ -28,19 +25,6 @@ READ = {
     0xAA: bytes.fromhex("DD A5 AA 00 FF 56 77"),
     0xA0: bytes.fromhex("DD A5 A0 00 FF 60 77"),
 }
-PROTECTIONS = (
-    "перенапряжение группы", "низкое напряжение группы",
-    "перенапряжение батареи", "низкое напряжение батареи",
-    "перегрев при заряде", "переохлаждение при заряде",
-    "перегрев при разряде", "переохлаждение при разряде",
-    "сверхток заряда", "сверхток разряда", "короткое замыкание",
-    "ошибка измерительного чипа", "блокировка MOSFET", "бит защиты 13",
-    "бит защиты 14", "бит защиты 15",
-)
-
-
-def protection_text(mask):
-    return ", ".join(name for bit, name in enumerate(PROTECTIONS) if mask & (1 << bit))
 
 
 class Link:
@@ -236,7 +220,7 @@ class LoadAnalysis:
 
 
 async def monitor(send, address, *, extended=False):
-    folder = Path(os.environ.get("LOCALAPPDATA", Path.cwd())) / "JBD-Diagnostics" / "history"
+    folder = history_dir()
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / datetime.now().strftime("JBD_%Y%m%d_%H%M%S_%f.csv")
     header = ["время", "адрес", "тип", "событие", "батарея_В", "ток_А", "заряд_проц",

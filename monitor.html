@@ -20,7 +20,14 @@
 </div></header>
 <main class="wrap">
   <div class="row navline">
-    <nav aria-label="Разделы"><button data-tab="overview" aria-pressed="true">Обзор</button><button data-tab="groups">Группы <span id="nGroups"></span></button><button data-tab="board">Плата и датчики</button><button data-tab="journal">Журнал</button></nav>
+    <nav aria-label="Разделы">
+      <button data-tab="overview" aria-pressed="true">Обзор</button>
+      <button data-tab="groups">Группы <span id="nGroups"></span></button>
+      <button data-tab="loads">Нагрузки <span id="nLoads"></span></button>
+      <button data-tab="board">Плата и датчики</button>
+      <button data-tab="journal">Журнал</button>
+      <button data-tab="archive">Архив</button>
+    </nav>
     <small id="updated"></small>
   </div>
   <p id="notice" class="notice" hidden></p>
@@ -36,6 +43,10 @@
         <div id="metrics" class="metrics"></div>
       </div>
     </section>
+    <button id="recentLoad" data-open="loads" hidden>
+      <svg viewBox="0 0 32 22" width="32" height="22" aria-hidden="true"><path d="M1 7h7l4 12 6-16 4 9 3-5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      <strong id="loadLabel"></strong><span id="loadBrief"></span><span class="mint">Разобрать →</span>
+    </button>
     <div class="grid">
       <section class="card">
         <div class="row"><h3>Напряжение групп</h3><button class="text" data-open="groups">Все группы →</button></div>
@@ -52,13 +63,14 @@
       </section>
     </div>
     <div class="grid">
-      <section class="card">
+      <section class="card" id="dynamics">
         <div class="row"><h3>Динамика</h3><div class="controls">
+          <button id="freeze" aria-pressed="false" title="Остановить только прокрутку графика">Пауза</button>
           <select id="metric" aria-label="Параметр графика"><option value="amps">Ток</option><option value="power">Мощность</option><option value="v">Напряжение</option><option value="soc">Заряд</option><option value="temp">Температуры</option><option value="spread">Разброс</option><option value="bounds">Мин. и макс. групп</option><option value="cell">Выбранная группа</option><option value="drop">Просадка группы</option></select>
           <select id="range" aria-label="Период графика"><option value="15">15 с</option><option value="30">30 с</option><option value="60" selected>1 мин</option><option value="900">15 мин</option><option value="3600">1 ч</option><option value="21600">6 ч</option><option value="43200">12 ч</option></select>
         </div></div>
         <div id="traceValues" class="legend sub"></div>
-        <canvas id="chart" aria-label="График показаний за выбранный период"></canvas>
+        <canvas id="chart" tabindex="0" aria-label="График показаний. Стрелки влево и вправо выбирают замер, Escape возвращает последний."></canvas>
         <div class="row"><small id="scale"></small><small id="periodNote"></small></div>
       </section>
       <section class="card">
@@ -74,12 +86,43 @@
   <div id="groups" hidden>
     <section class="card"><div class="row"><h3>Группы аккумулятора</h3><small>Выбери номер для графика</small></div>
       <div id="packSummary" class="facts wide"></div>
-      <div class="scroll"><table><thead><tr><th>Группа</th><th>Сейчас, В</th><th>К медиане</th><th>От старта</th><th>Мин. / макс., В</th><th>Баланс</th><th>Время баланса</th><th>Просадка</th><th>Пик просадки</th></tr></thead><tbody id="allGroups"></tbody></table></div>
+      <div class="scroll"><table><thead><tr><th>Группа</th><th id="groupVoltage">Сейчас, В</th><th>К медиане</th><th>От старта</th><th>Мин. / макс., В</th><th>Баланс</th><th>Время баланса</th><th>Просадка</th><th>Пик просадки</th></tr></thead><tbody id="allGroups"></tbody></table></div>
       <p class="hint">Время балансировки оценивается по флагу каждой группы между соседними замерами. Просадка считается от напряжения перед нагрузкой.</p>
     </section>
     <section class="card"><h3>Поведение групп за сеанс</h3>
       <div class="scroll"><table><thead><tr><th>Группа</th><th>На минимуме</th><th>На максимуме</th><th>Наибольшее отклонение</th><th>Включений баланса</th></tr></thead><tbody id="ranking"></tbody></table></div>
       <p class="hint">Доли считаются по числу замеров. При равенстве всех напряжений группа не получает отметку. Отклонение от медианы само по себе не доказывает неисправность.</p>
+    </section>
+  </div>
+  <div id="loads" hidden>
+    <section class="card">
+      <div class="row"><h3>Нагрузки за сеанс</h3><small id="loadCount"></small></div>
+      <p class="hint" id="loadEmpty">Запись начнётся при разряде от 3 А. Для расчёта просадки нужны хотя бы три замера в покое за пять секунд до старта.</p>
+      <div id="loadPane" hidden>
+        <aside>
+          <button id="followLoad" aria-pressed="true">Следить за последней</button>
+          <div id="loadList" aria-label="Выбор нагрузки"></div>
+        </aside>
+        <div class="loadDetail">
+          <div class="row"><h3 id="loadTitle"></h3><small id="loadTime"></small></div>
+          <div id="loadStats" class="facts"></div>
+          <div id="loadFlags" class="warning" hidden></div>
+          <div class="row moment">
+            <label>Замер <select id="moment">
+              <option value="peak">Пик тока</option>
+              <option value="minimum">Минимум напряжения</option>
+              <option value="deviation">Макс. отклонение просадки</option>
+              <option value="flag" hidden></option>
+            </select></label>
+            <strong id="momentTime"></strong>
+          </div>
+          <div id="momentReadout" class="readout"></div>
+          <p id="dropCaption"></p>
+          <div id="dropChart"></div>
+          <p class="hint" id="loadNote"></p>
+        </div>
+      </div>
+      <p class="hint">Начало нагрузки при разряде от 3 А, конец при снижении до 1 А. Короткий провал между ответами BMS может не попасть в запись.</p>
     </section>
   </div>
   <div id="board" hidden>
@@ -97,6 +140,16 @@
     <select id="filter" aria-label="Фильтр событий"><option value="">Все события</option><option value="important">Без балансировки</option><option value="safety">Защиты и MOSFET</option><option value="load">Нагрузка и просадки</option><option value="charge">Зарядка и баланс</option></select></div>
     <ol id="events"></ol><p class="hint">Здесь хранятся последние 300 сообщений. Все замеры и флаги баланса доступны в CSV.</p>
   </section></div>
+  <div id="archive" hidden>
+    <section class="card">
+      <div class="row"><h3>Архив поездок и зарядок</h3><button id="reloadHistory">Обновить список</button></div>
+      <p class="hint" id="archiveHint">Выберите запись. Она откроется в новой вкладке без остановки текущего опроса.</p>
+      <p class="warning" id="archiveError" role="alert" hidden></p>
+      <p class="hint" id="archiveStatus" role="status"></p>
+      <div id="historyList"></div>
+      <p class="hint">Папка записей на этом компьютере <code>%LOCALAPPDATA%\JBD-Diagnostics\history</code></p>
+    </section>
+  </div>
 </main>
 <dialog id="modal"><div class="row"><h3>Подключение BLE</h3><button id="close" aria-label="Закрыть">×</button></div>
   <p id="status"></p><form id="controls"><label>Адрес платы <input id="address" maxlength="17" placeholder="Автопоиск"></label>

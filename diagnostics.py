@@ -1,9 +1,32 @@
 """JBD read-only extensions and statistics. No BLE dependencies."""
+from collections import deque
 from datetime import date
+import os
+from pathlib import Path
 import statistics
 import struct
 
 from charge import MAX_STEP_S
+
+MODEL = "SP14S004P14S30A"
+PROTECTIONS = (
+    "перенапряжение группы", "низкое напряжение группы",
+    "перенапряжение батареи", "низкое напряжение батареи",
+    "перегрев при заряде", "переохлаждение при заряде",
+    "перегрев при разряде", "переохлаждение при разряде",
+    "сверхток заряда", "сверхток разряда", "короткое замыкание",
+    "ошибка измерительного чипа", "блокировка MOSFET", "бит защиты 13",
+    "бит защиты 14", "бит защиты 15",
+)
+
+
+def protection_text(mask):
+    return ", ".join(name for bit, name in enumerate(PROTECTIONS) if mask & (1 << bit))
+
+
+def history_dir():
+    return Path(os.environ.get("LOCALAPPDATA", Path.cwd())) / "JBD-Diagnostics" / "history"
+
 
 # Historical counts in register 0xAA are NOT in the order of the active mask.
 COUNTER_BITS = (10, 8, 9, 0, 1, 4, 5, 6, 7, 2, 3)
@@ -52,6 +75,60 @@ def observe(channel, value):
     channel["seen"] += 1
 
 
+class LoadHistory:
+    """Keep simultaneous measurements at key moments, even after the graph rolls over."""
+    def __init__(self):
+        self.recent = deque(maxlen=50)
+        self.count = 0
+        self.active = None
+
+    def finish(self, reason, sequence):
+        if self.active:
+            self.active.update(end=reason, changed=sequence)
+            self.active = None
+
+    def update(self, sample, details, sequence):
+        t, (v, a, _, mos, mask, n, _), cells, spread, pack, drops, *_ = sample
+        run = self.active
+        if run and (not 0 < t - run["last"] <= MAX_STEP_S or n != len(run["peak"]["cells"])):
+            self.finish("gap", sequence)
+            run = None
+        if len(sample) < 10 or not sample[9]:
+            self.finish("idle", sequence)
+            return
+        if not run:
+            self.count += 1
+            run = self.active = dict(number=self.count, start=t, time=details.get("timestamp"),
+                                     samples=0, end=None, spread=0, mask=0, mos_off=False,
+                                     marks={}, peak=None, minimum=None, deviation=None)
+            self.recent.append(run)
+        flags = sample[6]
+        run.update(last=t, changed=sequence, samples=run["samples"] + 1,
+                   spread=max(spread, run["spread"]), mask=run["mask"] | mask,
+                   mos_off=run["mos_off"] or not (mos & 2))
+        point = dict(time=details.get("timestamp"), v=v, a=a, cells=cells, pack=pack,
+                     drops=drops, flags=flags, mask=mask, mos=mos)
+        if not run["peak"] or a < run["peak"]["a"]:
+            run["peak"] = point
+        if not run["minimum"] or v < run["minimum"]["v"]:
+            run["minimum"] = point
+        if drops:
+            mid = statistics.median(drops)
+            point["excess"] = max(drops) - mid
+            prev = run["deviation"]
+            if not prev or point["excess"] > prev["excess"]:
+                run["deviation"] = point
+            if flags:
+                # Replace, never mutate maps or points already handed to the HTTP thread.
+                marks = run["marks"].copy()
+                for i in flags:
+                    old = marks.get(i)
+                    excess = drops[i - 1] - mid
+                    if not old or excess > old["excess"]:
+                        marks[i] = dict(excess=excess, point=point)
+                run["marks"] = marks
+
+
 class Session:
     """Full-rate statistics. Samples on opposite sides of a gap are never integrated."""
     def __init__(self):
@@ -70,7 +147,7 @@ class Session:
             self.interruptions += 1
         self.previous = None
 
-    def update(self, sample, details):
+    def update(self, sample, details, *, capture=True):
         t, (v, a, soc, _, mask, _, temps), cells, spread, _, drops, *_ = sample
         balance = details.get("balance", 0)
         if len(cells) != len(self.groups):
@@ -120,7 +197,8 @@ class Session:
                 group["max_drop"] = max(group["max_drop"] or 0, drops[i])
             if abs(mv - median) > abs(group["worst_delta"]):
                 group["worst_delta"] = mv - median
-        return self.snapshot()
+        if capture:
+            return self.snapshot()
 
     def snapshot(self):
         # Never pass live mutable lists to the HTTP thread.

@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import csv
 import json
 import re
 import threading
@@ -9,9 +10,8 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from jbd import MODEL, PROTECTIONS, monitor
-from diagnostics import Session
-from recording import running_monitor, follow_log
+from diagnostics import MODEL, PROTECTIONS, LoadHistory, Session
+from recording import LogReader, follow_log, history_file, recordings, running_monitor
 
 
 def page_html(snapshot=None):
@@ -39,11 +39,13 @@ def complete_length(stream):
 
 
 class Monitoring:
-    def __init__(self):
+    def __init__(self, *, archive=False):
         self.lock = threading.Lock()
+        self.archive = archive
         self.state = {"status": "Остановлено", "running": False, "model": MODEL,
                       "protocol": 2, "protections": PROTECTIONS}
         self.session = Session()
+        self.loads = LoadHistory()
         self.samples = deque(maxlen=2400)
         self.trend = deque(maxlen=4321)
         self.last_at = None
@@ -62,7 +64,8 @@ class Monitoring:
                 if not self.trend or self.trend[-1][1] is None or sample[0] - self.trend[-1][1][0] >= 10:
                     self.trend.append((self.sequence, sample))
                 self.state.update(sample=sample, details=details, charge=charge)
-                self.state["stats"] = self.session.update(sample, details)
+                self.loads.update(sample, details, self.sequence)
+                self.state["stats"] = self.session.update(sample, details, capture=not self.archive)
             elif kind == "event":
                 self.events.append(value)
             elif kind == "file":
@@ -72,12 +75,15 @@ class Monitoring:
                 if kind == "status":
                     self.state["status"] = value
                 if kind == "gap" or not value.startswith("Подключено"):
-                    if self.state.pop("sample", None) is not None:
+                    if self.last_at is not None:
                         self.session.gap()
                         self.sequence += 1
+                        self.loads.finish("stop" if self.cancel.is_set() else "gap", self.sequence)
                         self.samples.append((self.sequence, None))
                         self.trend.append((self.sequence, None))
-                    self.state.pop("details", None)
+                    if not self.archive:
+                        self.state.pop("sample", None)
+                        self.state.pop("details", None)
                     self.last_at = None
             else:
                 self.state[kind] = value
@@ -94,6 +100,7 @@ class Monitoring:
             self.state.pop("sample", None)
             self.state.pop("details", None)
             self.session = Session()
+            self.loads = LoadHistory()
             self.state.pop("stats", None)
             self.last_at = None
             self.file = None
@@ -114,6 +121,8 @@ class Monitoring:
 
     def run(self, address):
         async def watch():
+            from jbd import monitor
+
             task = asyncio.create_task(monitor(self.send, address, extended=True))
             while not task.done() and not self.cancel.is_set():
                 await asyncio.wait({task}, timeout=0.15)
@@ -137,6 +146,8 @@ class Monitoring:
             elapsed = None if self.last_at is None else time.monotonic() - self.last_at
             data = {
                 **self.state,
+                "load_count": self.loads.count,
+                "loads": [run.copy() for run in self.loads.recent if run["changed"] > after],
                 "events": list(self.events),
                 "points": [point for point in self.samples if point[0] > after],
                 "trend": [point for point in self.trend if point[0] > after]
@@ -144,9 +155,40 @@ class Monitoring:
                 "sequence": self.sequence,
                 "age": round(elapsed, 1) if elapsed is not None else None,
             }
-            if elapsed is not None and elapsed > 4:
+            if self.archive:
+                data.update(stats=self.session.snapshot(), age=None)
+            elif elapsed is not None and elapsed > 4:
                 data.update(sample=None, details=None, status="Нет свежих данных BMS. Ожидание ответа…")
             return data
+
+
+def archive_snapshot(name):
+    """Rebuild the session from complete CSV rows without touching the live monitor."""
+    path = history_file(name)
+    m = Monitoring(archive=True)
+    m.send("file", path)
+    reader = LogReader()
+    with path.open("rb") as stream:
+        end = complete_length(stream)
+        stream.seek(0)
+
+        def lines():
+            while stream.tell() < end:
+                line = stream.readline(end - stream.tell())
+                if not line:
+                    break
+                yield line.decode("utf-8-sig")
+
+        rows = csv.reader(lines(), delimiter=";", strict=True)
+        try:
+            for row in rows:
+                reader.consume(row, m.send)
+        except (ValueError, KeyError, OverflowError, csv.Error) as exc:
+            raise ValueError(f"Не удалось прочитать строку {rows.line_num}. Проверьте формат CSV.") from exc
+    if not m.session.samples:
+        raise ValueError("В записи пока нет завершённых замеров.")
+    m.loads.finish("eof", m.sequence)
+    return m.snapshot(0)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -178,7 +220,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         if self.path == "/":
-            self.respond(page_html(), "text/html; charset=utf-8")
+            library = {"library": True} if self.server.monitoring.archive else None
+            self.respond(page_html(library), "text/html; charset=utf-8")
+        elif self.path == "/api/history":
+            try:
+                self.json_response(recordings())
+            except OSError:
+                self.json_response({"error": "Папка истории недоступна."}, 500)
+        elif self.path.startswith("/archive/"):
+            try:
+                data = archive_snapshot(self.path.removeprefix("/archive/"))
+            except OSError:
+                data = {"library": True, "error": "Файл отсутствует или недоступен для чтения."}
+            except ValueError as exc:
+                data = {"library": True, "error": str(exc)}
+            self.respond(page_html(data), "text/html; charset=utf-8")
         elif match := re.fullmatch(r"/api/state(?:\?after=(\d{1,18}))?", self.path):
             self.json_response(self.server.monitoring.snapshot(int(match[1] or 0)))
         elif self.path == "/history.csv":
@@ -205,6 +261,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if self.server.monitoring.archive:
+            self.json_response({"error": "Открыт архив без подключения к BMS."}, 403)
+            return
         if self.server.monitoring.state.get("mirror"):
             self.json_response({"error": "Управление доступно в основном окне JBD."}, 409)
             return
@@ -237,11 +296,14 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--open", action="store_true")
+    parser.add_argument("--archive", action="store_true", help="Открыть архив без Bluetooth")
     args = parser.parse_args()
+    if args.port is None:
+        args.port = 0 if args.archive else 8765
     # Check before binding: Windows can allow two SO_REUSEADDR listeners on a port.
-    source = running_monitor(args.port) if args.port else None
+    source = running_monitor(args.port) if args.port and not args.archive else None
     if source:
         if source.get("protocol") == 2 or not source["running"]:
             if args.open:
@@ -251,13 +313,13 @@ if __name__ == "__main__":
     else:
         httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     with httpd as server:
-        m = server.monitoring = Monitoring()
+        m = server.monitoring = Monitoring(archive=args.archive)
         if source:
             m.state.update(mirror=True, running=True, status="Чтение журнала активной BMS…",
                            device=source.get("device"))
             m.thread = threading.Thread(target=follow_log, args=(m, source), daemon=True)
             m.thread.start()
-        else:
+        elif not args.archive:
             m.start("")
         url = f"http://127.0.0.1:{server.server_port}/"
         print(url, flush=True)
@@ -268,5 +330,6 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             pass
         finally:
-            server.monitoring.stop()
-            server.monitoring.thread.join(timeout=5)
+            if not args.archive:
+                m.stop()
+                m.thread.join(timeout=5)
