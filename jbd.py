@@ -219,7 +219,27 @@ class LoadAnalysis:
         return pack, drops, suspects, events
 
 
-async def monitor(send, address, *, extended=False):
+async def discover_boards(selected=""):
+    """Scan only. Keep the existing priority for automatic connections."""
+    found = await BleakScanner.discover(timeout=4, return_adv=True)
+    candidates = []
+    for dev, adv in found.values():
+        name = (adv.local_name or dev.name or "").upper()
+        if selected:
+            if dev.address.upper() != selected:
+                continue
+        elif SERVICE not in adv.service_uuids and not re.search(r"SP14S004|JBD|XIAOXIANG|JIABAIDA", name):
+            continue
+        priority = 2 if MODEL in name else int("SP14S004" in name)
+        candidates.append((priority, adv.rssi, dev, adv.local_name or dev.name))
+    return sorted(candidates, key=lambda row: row[:2], reverse=True)
+
+
+def board_list(candidates):
+    return [dict(address=dev.address, name=name, rssi=rssi) for _, rssi, dev, name in candidates]
+
+
+async def monitor(send, address, *, extended=False, phone=None):
     folder = history_dir()
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / datetime.now().strftime("JBD_%Y%m%d_%H%M%S_%f.csv")
@@ -244,6 +264,8 @@ async def monitor(send, address, *, extended=False):
     last_balance_log = -60.
     header += ["прошивка", "дата_производства", "сумма_групп_мВ", "разность_с_батареей_мВ",
                "мин_группы_мВ", "макс_группы_мВ", "медиана_мВ", "баланс_маска", "хвост_03_hex"]
+    header += ["счётчики_AA", "время_AA", "делитель_тока"]
+    counters_csv = ""
     with path.open("x", encoding="utf-8-sig", newline="") as file, ExitStack() as cleanup:
         writer = csv.writer(file, delimiter=";")
         writer.writerow(header)
@@ -265,27 +287,33 @@ async def monitor(send, address, *, extended=False):
 
         cleanup.callback(finish_charge)
         while True:
+            # The BLE client context has exited before the phone is invited to connect.
+            if phone is not None and phone.is_set():
+                tracker.disconnect()
+                previous = None
+                event("Пауза опроса для телефона")
+                send("gap", "phone")
+                while phone.is_set():
+                    await asyncio.sleep(.2)
+                event("Возврат опроса на ПК")
+                if extended:
+                    identity.clear()
+                    counters_csv = ""
+                    last_counter_read = None
+                    extra_queue = deque((0xAA, 0x05, 0xA0))
+                    probe_status = {f"{reg:02X}": "ожидание" for reg in extra_queue}
+                    next_probe = 0
             analysis = LoadAnalysis()
             try:
                 send("status", "Поиск BMS по Bluetooth…")
-                found = await BleakScanner.discover(timeout=4, return_adv=True)
-                candidates = []
-                for dev, adv in found.values():
-                    name = (adv.local_name or dev.name or "").upper()
-                    if selected:
-                        if dev.address.upper() != selected:
-                            continue
-                    elif SERVICE not in adv.service_uuids and not re.search(
-                        r"SP14S004|JBD|XIAOXIANG|JIABAIDA", name
-                    ):
-                        continue
-                    priority = 2 if MODEL in name else int("SP14S004" in name)
-                    candidates.append((priority, adv.rssi, dev))
+                candidates = await discover_boards(selected)
+                if extended and not selected:
+                    send("nearby", board_list(candidates))
                 if not candidates:
                     send("status", "BMS не найдена. Повторяю поиск…")
                     continue
 
-                for _, rssi, dev in sorted(candidates, key=lambda row: row[:2], reverse=True):
+                for _, rssi, dev, ble_name in candidates:
                     validated = False
                     try:
                         send("status", f"Подключение к {dev.name or dev.address}…")
@@ -307,7 +335,7 @@ async def monitor(send, address, *, extended=False):
                             await asyncio.sleep(0.25)
                             rate = deque(maxlen=21)
                             last_suspects = ()
-                            while client.is_connected:
+                            while client.is_connected and not (phone is not None and phone.is_set()):
                                 try:
                                     raw_info = await link.read(3)
                                 except TimeoutError:
@@ -387,16 +415,19 @@ async def monitor(send, address, *, extended=False):
                                     details["firmware"], details["production"], sum(cells),
                                     sum(cells) - round(volts * 1000), min(cells), max(cells),
                                     statistics.median(cells), hex(balance), details["extra_hex"],
+                                    counters_csv, identity.get("counter_time"), details["scale"],
                                 ])
                                 if t - last_flush >= 1:
                                     file.flush()
                                     last_flush = t
-                                details.update(address=selected, name=dev.name or selected,
+                                details.update(address=selected, name=ble_name or selected,
                                                protection=protection_text(mask), timestamp=stamp.isoformat(),
                                                probe_status=probe_status.copy(), **identity)
                                 sample = (t - origin, info, cells, spread, pack, drops, suspects,
                                           hz, frame_delay, analysis.active)
                                 send("reading", (sample, details, charge))
+                                if phone is not None and phone.is_set():
+                                    break
                                 if last_counter_read is not None and t - last_counter_read >= 300:
                                     extra_queue.append(0xAA)
                                     last_counter_read = None
@@ -410,14 +441,25 @@ async def monitor(send, address, *, extended=False):
                                         if register == 0xAA:
                                             last_counter_read = t
                                             identity["counter_time"] = stamp.strftime("%H:%M:%S")
+                                            counters_csv = "|".join(
+                                                f"{bit}:{value}" for bit, value in result.items() if value is not None
+                                            )
                                     else:
                                         identity.pop(name, None)
+                                        if register == 0xAA:
+                                            identity.pop("counter_time", None)
+                                            counters_csv = ""
                                     next_probe = time.monotonic() + 2
                                     event(f"Чтение 0x{register:02X} · {status}")
                                 if charge and charge["status"] == "charging":
                                     # Limit multi-hour CSV volume. Resume fast sampling at the first pause.
                                     await asyncio.sleep(max(0, 1 - (time.monotonic() - basic_t)))
-                            raise OSError("Соединение Bluetooth разорвано")
+                            if phone is None or not phone.is_set():
+                                raise OSError("Соединение Bluetooth разорвано")
+                            summary = analysis.finish("Пауза для телефона во время нагрузки")
+                            if summary:
+                                event(summary)
+                        break
                     except asyncio.CancelledError:
                         summary = analysis.finish("Наблюдение завершено")
                         if summary:
@@ -437,7 +479,8 @@ async def monitor(send, address, *, extended=False):
                             event(f"Пауза опроса: {exc}")
                             raise
                         send("status", f"{dev.name or dev.address}: {exc}. Повторяю поиск…")
-                await asyncio.sleep(1)
+                if phone is None or not phone.is_set():
+                    await asyncio.sleep(1)
             except asyncio.CancelledError:
                 raise
             except BleakBluetoothNotAvailableError as exc:

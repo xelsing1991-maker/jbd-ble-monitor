@@ -91,7 +91,8 @@ class LogReader:
             if "Пауза опроса" in row["событие"]:
                 self.charge.disconnect()
                 self.loading = False
-                send("gap", None)
+                self.last = None
+                send("gap", "phone" if row["событие"].startswith("Пауза опроса для телефона") else None)
             send("event", stamp.strftime("%H:%M:%S.%f")[:-3] + "  " + row["событие"])
             return
         if row.get("тип") != "замер":
@@ -138,6 +139,16 @@ class LogReader:
         if row.get("прошивка"):
             data["firmware"] = row["прошивка"]
         data["extra_hex"] = row.get("хвост_03_hex")
+        if row.get("делитель_тока") in ("10", "100"):
+            data["scale"] = int(row["делитель_тока"])
+        if row.get("счётчики_AA"):
+            counters = {}
+            for entry in row["счётчики_AA"].split("|"):
+                bit, count = entry.split(":")
+                if not 0 <= int(bit) < 16 or not 0 <= int(count) < 65535:
+                    raise ValueError("Неверное значение счётчика защиты")
+                counters[bit] = int(count)
+            data.update(counters=counters, counter_time=row.get("время_AA"))
         info = (v, a, soc, mos, mask, n, temps)
         self.loading = bool(drops) or a <= -3 or (self.loading and a < -1)
         sample = (t, info, cells, max(cells)-min(cells), pack, drops, suspects,

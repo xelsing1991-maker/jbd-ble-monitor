@@ -14,6 +14,7 @@
   </div>
   <div class="actions">
     <span class="pill" id="linkState" role="status">Ожидание</span>
+    <button id="bigView" aria-pressed="false">Крупно</button>
     <a class="button" id="csv" aria-disabled="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>CSV</a>
     <button id="connection">Подключение</button>
   </div>
@@ -24,6 +25,7 @@
       <button data-tab="overview" aria-pressed="true">Обзор</button>
       <button data-tab="groups">Группы <span id="nGroups"></span></button>
       <button data-tab="loads">Нагрузки <span id="nLoads"></span></button>
+      <button data-tab="phone" id="phoneTab">Белый слон</button>
       <button data-tab="board">Плата и датчики</button>
       <button data-tab="journal">Журнал</button>
       <button data-tab="archive">Архив</button>
@@ -41,6 +43,10 @@
       <div class="summaryContent">
         <div class="row"><div><div class="eyebrow">Состояние батареи</div><h2 id="mode">Ожидание BMS</h2></div><div id="mos" class="chips"></div></div>
         <div id="metrics" class="metrics"></div>
+        <div id="runTime" hidden>
+          <label>До <select id="reserve" aria-label="Резерв заряда"><option value="10">10%</option><option value="20" selected>20%</option><option value="30">30%</option></select></label>
+          <strong id="remainingTime"></strong><small id="rateNote"></small>
+        </div>
       </div>
     </section>
     <button id="recentLoad" data-open="loads" hidden>
@@ -70,8 +76,12 @@
           <select id="range" aria-label="Период графика"><option value="15">15 с</option><option value="30">30 с</option><option value="60" selected>1 мин</option><option value="900">15 мин</option><option value="3600">1 ч</option><option value="21600">6 ч</option><option value="43200">12 ч</option></select>
         </div></div>
         <div id="traceValues" class="legend sub"></div>
-        <canvas id="chart" tabindex="0" aria-label="График показаний. Стрелки влево и вправо выбирают замер, Escape возвращает последний."></canvas>
+        <canvas id="chart" tabindex="0" aria-label="График показаний. Стрелки влево и вправо выбирают замер, Enter фиксирует для сверки с телефоном, Escape возвращает последний."></canvas>
         <div class="row"><small id="scale"></small><small id="periodNote"></small></div>
+        <div class="row sub" id="chartTools" hidden>
+          <small id="chartHint">Нажмите на график, чтобы выбрать замер для сверки с телефоном.</small>
+          <button class="text" id="compareChart" hidden>Сверить с телефоном →</button>
+        </div>
       </section>
       <section class="card">
         <div class="row"><h3>Термодатчики</h3><button class="text" data-open="board">К плате →</button></div>
@@ -86,7 +96,7 @@
   <div id="groups" hidden>
     <section class="card"><div class="row"><h3>Группы аккумулятора</h3><small>Выбери номер для графика</small></div>
       <div id="packSummary" class="facts wide"></div>
-      <div class="scroll"><table><thead><tr><th>Группа</th><th id="groupVoltage">Сейчас, В</th><th>К медиане</th><th>От старта</th><th>Мин. / макс., В</th><th>Баланс</th><th>Время баланса</th><th>Просадка</th><th>Пик просадки</th></tr></thead><tbody id="allGroups"></tbody></table></div>
+      <div class="scroll"><table><thead><tr><th>Группа</th><th id="groupVoltage">Сейчас, В</th><th>К медиане</th><th>От старта</th><th>Среднее, В</th><th>Мин. / макс., В</th><th>Баланс</th><th>Время баланса</th><th>Просадка</th><th>Пик просадки</th></tr></thead><tbody id="allGroups"></tbody></table></div>
       <p class="hint">Время балансировки оценивается по флагу каждой группы между соседними замерами. Просадка считается от напряжения перед нагрузкой.</p>
     </section>
     <section class="card"><h3>Поведение групп за сеанс</h3>
@@ -125,14 +135,58 @@
       <p class="hint">Начало нагрузки при разряде от 3 А, конец при снижении до 1 А. Короткий провал между ответами BMS может не попасть в запись.</p>
     </section>
   </div>
+  <div id="phone" hidden>
+    <section class="card" id="handoff">
+      <div class="row"><h3>Bluetooth на телефоне</h3><small id="phoneDevice"></small></div>
+      <div class="row sub"><p id="handoffNote" role="status"></p><button id="handoffButton" class="primary">Освободить для телефона</button></div>
+      <p class="hint">Опрос возобновится по вашей команде. Программа продолжит тот же CSV и исключит паузу из расчётов. Заряд и разряд батареи не переключаются.</p>
+      <p id="phoneError" class="amber" role="alert"></p>
+    </section>
+    <section class="card">
+      <div class="row"><h3>Сверка с «Белым слоном»</h3><button id="comparePause" hidden>Сравнить до и после паузы</button></div>
+      <p class="hint">В «Белом слоне» нажмите среднюю кнопку внизу, чтобы открыть полную таблицу групп. Выберите её снимок или вставьте через Ctrl+V. Распознавание выполняется на этом ПК. Программа не сохраняет снимок.</p>
+      <p class="hint" id="needReference" hidden>Подключите BMS или откройте запись из архива, чтобы выбрать замер ПК.</p>
+      <div class="phoneTools">
+        <label class="button" id="chooseLabel">Выбрать снимок<input id="screenFile" type="file" accept="image/png,image/jpeg"></label>
+        <button id="manual">Ввести текстом</button>
+        <button id="clearPhone">Очистить</button>
+        <small id="screenStatus" role="status"></small>
+      </div>
+      <div id="manualBox" hidden>
+        <label for="voltText">Вставьте по порядку значения в В или мВ (3,801 3,799 3802) либо укажите номера групп (№1 3,801 №2 3,799).</label>
+        <textarea id="voltText" rows="3" maxlength="8000" spellcheck="false"></textarea>
+        <button id="fillPhone">Заполнить поля</button>
+      </div>
+      <div id="phoneReview" hidden>
+        <div id="screenPreview" hidden><img id="screenImage" alt="Снимок для проверки номеров групп"></div>
+        <div>
+          <div class="row"><h3>Группы с телефона</h3><small>мВ</small></div>
+          <p class="hint">Проверьте номера и исправьте пропуски. При распознавании порядок строк может отличаться.</p>
+          <div id="phoneCells"></div>
+          <div class="phoneTools">
+            <label>Замер ПК <select id="comparePoint"></select></label>
+            <button id="compareScreen" class="primary">Сравнить</button>
+          </div>
+          <p id="compareHint" class="hint"></p>
+        </div>
+      </div>
+      <p id="screenError" class="amber" role="alert"></p>
+    </section>
+    <section id="comparison" class="card" hidden>
+      <div class="row"><h3>Разница напряжений</h3><small id="compareTime"></small></div>
+      <div id="compareStats" class="facts wide"></div>
+      <div class="scroll"><table><thead><tr><th>Группа</th><th id="refTitle"></th><th id="otherTitle"></th><th>Разница</th><th>К медиане разниц</th></tr></thead><tbody id="compareRows"></tbody></table></div>
+      <p class="hint">Разница считается от первого столбца ко второму. Последний столбец показывает отклонение каждой группы от общего сдвига. Разное время, нагрузка и округление влияют на результат.</p>
+    </section>
+  </div>
   <div id="board" hidden>
     <div class="grid">
       <section class="card"><h3>Плата и связь</h3><div id="boardInfo" class="facts three"></div></section>
       <section class="card"><h3>Температура по каналам</h3><div id="ntcs"></div><p class="hint">Номер соответствует порядку в ответе BMS. Физическое расположение датчиков плата не передаёт.</p></section>
     </div>
     <section class="card"><div class="row"><h3>Защиты</h3><small id="counterStamp"></small></div>
-      <div class="scroll"><table><thead><tr><th>Событие</th><th>Состояние</th><th>За сеанс</th><th>Счётчик платы</th></tr></thead><tbody id="protections"></tbody></table></div>
-      <p class="hint">За сеанс учитываются переходы в активное состояние. Счётчики платы загружаются отдельно при поддержке 0xAA. Прочерк означает отсутствие данных.</p>
+      <div class="scroll"><table><thead><tr><th>Событие</th><th>Состояние</th><th>За сеанс</th><th>Счётчик платы</th><th>Изменение платы</th></tr></thead><tbody id="protections"></tbody></table></div>
+      <p class="hint">За сеанс учитываются переходы в активное состояние. Изменение счётчика 0xAA считается от первого чтения и может включать паузу. При уменьшении счётчика разница скрыта. Прочерк означает отсутствие данных.</p>
     </section>
     <section class="card"><h3>Данные протокола</h3><div id="protocol" class="facts three"></div></section>
   </div>
@@ -152,11 +206,16 @@
   </div>
 </main>
 <dialog id="modal"><div class="row"><h3>Подключение BLE</h3><button id="close" aria-label="Закрыть">×</button></div>
-  <p id="status"></p><form id="controls"><label>Адрес платы <input id="address" maxlength="17" placeholder="Автопоиск"></label>
+  <p id="status"></p>
+  <div class="row"><h3>Платы поблизости</h3><button type="button" id="scan">Найти платы</button></div>
+  <div id="nearby"></div>
+  <small id="scanNote">Для поиска без подключения остановите опрос.</small>
+  <form id="controls"><label>Адрес платы из XiaoXiang <input id="address" maxlength="17" spellcheck="false" placeholder="Автопоиск или 12 цифр и букв A–F"></label>
   <div class="row"><button id="start" class="primary">Подключить</button><button id="stop" type="button">Остановить опрос</button></div>
   <small>Остановка опроса не отключает зарядное устройство.</small></form><p id="error" role="alert"></p>
 </dialog>
 <script id="snapshot" type="application/json">null</script>
 <script>/*DASHBOARD_JS*/</script>
+<script>/*XIAOXIANG_JS*/</script>
 </body>
 </html>

@@ -6,7 +6,7 @@ from pathlib import Path
 import statistics
 import struct
 
-from charge import MAX_STEP_S
+from charge import MAX_STEP_S, START_A, WINDOW_S, window_average
 
 MODEL = "SP14S004P14S30A"
 PROTECTIONS = (
@@ -139,6 +139,10 @@ class Session:
         self.seconds = self.ah_in = self.ah_out = self.wh_in = self.wh_out = 0.
         self.interruptions = 0
         self.protections = [0] * 16
+        self.board_first = {}
+        self.board_last = {}
+        self.board_decreased = set()
+        self.discharge = deque()
         self.extrema = {key: new_channel(None) for key in ("v", "a", "w", "spread", "soc")}
         self.balance_time = 0.
 
@@ -146,15 +150,22 @@ class Session:
         if self.previous is not None:
             self.interruptions += 1
         self.previous = None
+        self.discharge.clear()
 
     def update(self, sample, details, *, capture=True):
-        t, (v, a, soc, _, mask, _, temps), cells, spread, _, drops, *_ = sample
+        t, (v, a, soc, mos, mask, _, temps), cells, spread, _, drops, *_ = sample
         balance = details.get("balance", 0)
         if len(cells) != len(self.groups):
             if self.groups:
                 self.__init__()
-            self.groups = [dict(new_channel(mv), balanced=0., switches=0, lowest=0, highest=0,
+            self.groups = [dict(new_channel(mv), total=0, balanced=0., switches=0, lowest=0, highest=0,
                                 max_drop=None, worst_delta=0) for mv in cells]
+        for key, value in (details.get("counters") or {}).items():
+            if value is not None:
+                self.board_first.setdefault(key, value)
+                if value < self.board_last.get(key, value):
+                    self.board_decreased.add(key)
+                self.board_last[key] = value
         if len(self.sensors) != len(temps):
             self.sensors = [new_channel(x) for x in temps]
         for ntc, value in zip(self.sensors, temps):
@@ -166,9 +177,15 @@ class Session:
         last_balance = 0
         dt = 0
         if self.previous:
-            ts, last_v, last_a, last_balance, last_mask = self.previous
+            ts, last_v, last_a, last_balance, last_mask, last_mos = self.previous
             dt = t - ts
             self.seconds += dt
+            if max(last_a, a) <= -START_A and not (last_mask | mask) and (last_mos & mos & 2):
+                self.discharge.append((ts, t, -(last_a + a) / 2))
+                while self.discharge and self.discharge[0][1] <= t - WINDOW_S:
+                    self.discharge.popleft()
+            else:
+                self.discharge.clear()
             if last_balance:
                 self.balance_time += dt
             if last_a * a >= 0:
@@ -181,12 +198,13 @@ class Session:
             for bit in range(16):
                 if mask & ~last_mask & (1 << bit):
                     self.protections[bit] += 1
-        self.previous = (t, v, a, balance, mask)
+        self.previous = (t, v, a, balance, mask, mos)
         self.samples += 1
         median = statistics.median(cells)
         low, high = min(cells), max(cells)
         for i, (group, mv) in enumerate(zip(self.groups, cells)):
             observe(group, mv)
+            group["total"] += mv
             group["lowest"] += int(mv == low and low != high)
             group["highest"] += int(mv == high and low != high)
             if last_balance & (1 << i):
@@ -208,6 +226,9 @@ class Session:
             "wh_in": round(self.wh_in, 4), "wh_out": round(self.wh_out, 4),
             "ah_in": round(self.ah_in, 5), "ah_out": round(self.ah_out, 5),
             "trips": self.protections.copy(),
+            "board_first": self.board_first.copy(), "board_decreased": sorted(self.board_decreased),
+            "discharge_a": window_average(self.discharge, self.previous[0]) if self.previous else None,
+            "discharge_window": min(WINDOW_S, int(self.discharge[-1][1] - self.discharge[0][0])) if self.discharge else 0,
             "channels": {key: d.copy() for key, d in self.extrema.items()},
             "groups": [dict(g, balanced=round(g["balanced"], 2)) for g in self.groups],
             "sensors": [s.copy() for s in self.sensors],

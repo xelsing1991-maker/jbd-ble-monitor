@@ -13,7 +13,7 @@ button,select,.button{cursor:pointer;transition:background .12s,border-color .12
 button:hover:enabled,.button[href]:hover,select:hover{border-color:var(--mint);background:#1e3441}
 button:disabled,.button[aria-disabled=true]{opacity:.48;cursor:default}
 .primary{color:#102d27;background:var(--mint);font-weight:650}
-.primary:hover:enabled{color:var(--mint)}
+button.primary:hover:enabled{background:#9df2d7;color:#102d27}
 :focus-visible{outline:2px solid var(--mint);outline-offset:3px}
 a{text-decoration:none}
 select{font-size:13px;padding:6px 9px}
@@ -86,7 +86,8 @@ main{padding-bottom:30px}
 .sensor:last-child{border-bottom:0}
 .sensor strong{font-size:21px;font-weight:600}
 .sensor small{flex:1 0 100%}
-#chart{display:block;width:100%;height:187px;margin:6px 0;touch-action:pan-y}
+#chart{display:block;width:100%;height:187px;margin:6px 0;touch-action:pan-y;cursor:crosshair}
+#chartTools{border-top:1px solid var(--line);padding-top:12px;margin-bottom:0}
 #freeze{padding:6px 10px;font-size:13px}
 #freeze[aria-pressed=true]{color:var(--amber);border-color:#80613b}
 #traceValues{min-height:20px}
@@ -109,6 +110,49 @@ dialog input{width:100%;margin:6px 0 16px}
 dialog small{display:block;margin-top:12px}
 #error{color:var(--amber)}
 #error:empty{margin:0}
+#phoneTab.waiting:after{content:"";display:inline-block;width:7px;height:7px;background:var(--amber);margin:0 0 2px 6px;border-radius:50%}
+#controls{margin-top:20px}
+#nearby{display:grid;gap:6px;max-height:215px;overflow:auto;margin-top:8px}
+#nearby button{display:grid;grid-template-columns:1fr auto;align-items:center;text-align:left;gap:2px 12px}
+#nearby strong{overflow-wrap:anywhere}
+#nearby small{margin:0}
+#nearby small:last-child{grid-column:1/-1}
+#runTime,.phoneTools{display:flex;align-items:center;gap:10px 14px;flex-wrap:wrap;margin-top:15px}
+#runTime{border-top:1px solid #2f434a;padding-top:12px}
+#runTime strong{color:var(--blue)}
+#handoffNote{flex:1 1 400px;color:var(--fg);max-width:76ch}
+#phone .hint{max-width:100ch}
+#phone .amber:not(:empty){margin-top:12px}
+#chooseLabel{position:relative;overflow:hidden}
+#chooseLabel:focus-within{outline:2px solid var(--mint);outline-offset:3px}
+#chooseLabel:not([aria-disabled=true]):hover{border-color:var(--mint)}
+#screenFile{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer;padding:0}
+#manualBox{margin-top:18px}
+#voltText{display:block;width:100%;max-height:250px;resize:vertical;margin:7px 0 12px;border:1px solid #34495b;border-radius:8px;background:var(--dim);color:var(--fg);font:inherit;padding:12px}
+#phoneReview{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,2fr);gap:22px;border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
+#screenPreview{display:flex;align-items:flex-start;justify-content:center;max-height:520px;overflow:auto;background:var(--dim);border-radius:8px}
+#screenPreview[hidden]+div{grid-column:1/-1}
+#screenImage{display:block;width:100%;height:auto;max-height:520px;object-fit:contain;cursor:zoom-in}
+#screenImage.zoom{width:auto;max-height:none;flex:none;cursor:zoom-out}
+#screenPreview:has(.zoom){justify-content:start}
+#phoneCells{display:grid;grid-template-columns:repeat(auto-fit,minmax(78px,1fr));gap:10px;margin:15px 0}
+#phoneCells label{display:grid;gap:4px}
+#phoneCells input{width:100%;padding:8px 10px;font-size:17px;font-weight:600;min-width:0}
+#phoneCells input[aria-invalid=true]{border-color:var(--amber)}
+#comparePoint{max-width:min(100%,72vw)}
+#comparison{scroll-margin:14px}
+#comparison td:first-child{width:105px}
+.big .navline,.big #recentLoad,.big #overview>.grid+.grid,.big #overview>section:not(.summary),.big #overview>.grid>section+section,.big #groupFocus,.big #csv,.big #connection{display:none}
+.big main{padding-block:18px}
+.big .wrap{width:min(96%,1900px)}
+.big #overview>.grid{display:block}
+.big .metrics strong{font-size:clamp(23px,2.35vw,46px);white-space:normal;overflow-wrap:anywhere}
+.big .metrics small,.big .chips span,.big #runTime strong,.big #spread{font-size:clamp(15px,1.3vw,24px)}
+.big .battery{flex-basis:clamp(138px,13vw,230px)}
+.big .battery strong{font-size:clamp(32px,3vw,52px)}
+.big .col .track{height:clamp(100px,28vh,395px);width:min(76%,68px)}
+.big .col b,.big .col span.num{font-size:clamp(15px,1.5vw,27px)}
+.big #bars{--barMin:48px}
 .library .actions,.library .navline{display:none}
 .library main{max-width:920px;margin-top:24px}
 #historyList{margin-top:8px}
@@ -178,6 +222,9 @@ dialog small{display:block;margin-top:12px}
   #loadList{display:flex;overflow-x:auto}
   #loadList button{flex:0 0 202px}
   #followLoad{width:auto}
+  #phoneReview{grid-template-columns:1fr}
+  #screenImage{max-height:340px}
+  #screenPreview{max-height:340px}
 }
 @media(max-width:650px){
   .wrap{width:94%}h1{font-size:18px}h3{font-size:17px}.top{gap:12px}
@@ -214,5 +261,16 @@ dialog small{display:block;margin-top:12px}
   #dropChart:not(.voltage)>div:not(.dropHead){grid-template-rows:auto auto;gap:0 5px;padding:4px 0}
   #dropChart:not(.voltage)>div:not(.dropHead)>span:nth-child(5){display:block;font-size:11px;grid-column:3/5}
   #momentReadout{font-size:13px;gap:4px 12px}
+  .actions{gap:7px}.actions button,.actions a{padding:7px 8px}
+  .phoneTools{gap:8px}
+  .phoneTools button,#chooseLabel{font-size:13px;padding:8px 10px}
+  #phoneCells{grid-template-columns:repeat(auto-fit,minmax(63px,1fr));gap:6px}
+  #phoneCells input{font-size:16px;padding:8px 5px}
+  #runTime{grid-column:1/-1;margin:0}
+  .big .metrics strong{font-size:clamp(17px,4.7vw,24px)}
+  .big .battery strong{font-size:22px}
+  .big .chips span,.big .metrics small{font-size:12px}
+  .big #bars{--barMin:21px}
+  .big .col span.num{font-size:13px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}

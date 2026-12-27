@@ -13,6 +13,16 @@ MIN_AVERAGE_S = 20
 WINDOW_S = 60
 
 
+def window_average(window, t):
+    """Time-weighted current in a contiguous period of charge or discharge."""
+    if not window:
+        return None
+    start = max(t - WINDOW_S, window[0][0])
+    if t - start < MIN_AVERAGE_S:
+        return None
+    return sum((b - max(a, start)) * amps for a, b, amps in window) / (t - start)
+
+
 def target_minutes(target, soc, remaining, capacity, average):
     """Linear estimate only. A capacity counter inconsistent with SOC is not usable."""
     if not average or not 0 <= soc < target <= 100 or not 0 <= remaining <= capacity or capacity <= 0:
@@ -77,14 +87,6 @@ class ChargeTracker:
         while self.window and self.window[0][1] <= t - WINDOW_S:
             self.window.popleft()
 
-    def _average(self, t):
-        if not self.window:
-            return None
-        start = max(t - WINDOW_S, self.window[0][0])
-        if t - start < MIN_AVERAGE_S:
-            return None
-        return sum((b - max(a, start)) * amps for a, b, amps in self.window) / (t - start)
-
     def update(self, t, volts, current, soc, cells, remaining, capacity, *, blocked=False):
         events = []
         spread = max(cells) - min(cells)
@@ -125,7 +127,7 @@ class ChargeTracker:
             if self.open:
                 self.last = (t, current, power)
         if self.confirmed:
-            average = self._average(t)
+            average = window_average(self.window, t)
             estimates = {} if blocked else {
                 str(target): target_minutes(target, soc, remaining, capacity, average)
                 for target in (80, 90, 100)

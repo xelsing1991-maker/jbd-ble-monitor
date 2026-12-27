@@ -20,10 +20,11 @@ const bit=(n,i)=>Boolean((n>>>i)&1);
 const temperatures=s=>(s?.[1][6]??[]).filter(Number.isFinite);
 const snapshot=JSON.parse($("snapshot").textContent);
 let state={},points=[],trend=[],sequence=0,selected=0,page="overview",pending=false,lastEvents="",hover=null;
-let loads=[],chosenLoad=null,loadView="",frozen=null,lastStamp=null;
+let loads=[],chosenLoad=null,loadView="",frozen=null,lastStamp=null,chartPoint=null;
 const bars=[];
 function show(tab){
   page=tab;
+  if(tab!=="overview")setBig(false);
   for(const button of document.querySelectorAll("[data-tab]")){
     $(button.dataset.tab).hidden=button.dataset.tab!==page;
     button.setAttribute("aria-pressed",button.dataset.tab===page);
@@ -39,15 +40,34 @@ for(const btn of document.querySelectorAll("[data-tab],[data-open]"))btn.onclick
 };
 $("connection").onclick=()=>$("modal").showModal();
 $("close").onclick=()=>$("modal").close();
+function setBig(enabled){
+  document.body.classList.toggle("big",enabled);
+  $("bigView").setAttribute("aria-pressed",enabled);
+  text("bigView",enabled?"Обычный вид":"Крупно");
+}
+$("bigView").onclick=()=>{
+  setBig(!document.body.classList.contains("big"));
+  show("overview");
+};
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape"&&!$("modal").open&&document.body.classList.contains("big"))setBig(false);
+});
 try{
   const saved=localStorage.getItem("jbd.target");
   if(["80","90","100"].includes(saved))$("target").value=saved;
+  const reserve=localStorage.getItem("jbd.reserve");
+  if(["10","20","30"].includes(reserve))$("reserve").value=reserve;
 }catch{}
+$("reserve").onchange=()=>{
+  try{localStorage.setItem("jbd.reserve",$("reserve").value)}catch{}
+  render();
+};
 $("target").onchange=()=>{
   try{localStorage.setItem("jbd.target",$("target").value)}catch{}
   render();
 };
 function selectGroup(i){
+  setBig(false);
   selected=i;$("metric").value="cell";hover=null;
   if(page!=="overview")show("overview");else render();
   $("dynamics").scrollIntoView({block:"nearest"});
@@ -91,6 +111,24 @@ function renderBars(s,d,stats){
     active.length?"Балансировка групп "+active.join(", "):"Балансировка выключена";
   focus.replaceChildren(row,node("small",note));
 }
+function renderReserve(s,d,stat){
+  $("runTime").hidden=!s||!!snapshot||s[1][1]>-.1;
+  if($("runTime").hidden)return;
+  const [,,soc,mos,mask]=s[1],target=Number($("reserve").value),avg=stat.discharge_a;
+  let result;
+  if(mask||!(mos&2))result="Прогноз приостановлен по состоянию BMS";
+  else if(soc<=target)result="Резерв уже достигнут";
+  else if(!(d.capacity>0&&Number.isFinite(d.remaining)&&d.remaining>=0&&d.remaining<=d.capacity)||
+          Math.abs(100*d.remaining/d.capacity-soc)>3)result="Нет согласованных данных об остатке";
+  else if(!(avg>0))result="Нужно 20 с непрерывного разряда";
+  else{
+    const minutes=Math.max(1,Math.round((d.remaining-d.capacity*target/100)*60/avg));
+    result=d.remaining<=d.capacity*target/100?"Остаток у границы резерва":
+      "≈ "+(minutes>=60?Math.floor(minutes/60)+" ч ":"")+minutes%60+" мин";
+  }
+  text("remainingTime",result);
+  text("rateNote",avg>0?"Если сохранится средний ток "+fmt(avg,2,"А")+" за последние "+(stat.discharge_window??60)+" с.":"Оценка не управляет разрядом.");
+}
 function renderCharge(s,d,stat){
   const c=state.charge, [v,a,soc,mos,mask]=s?.[1]??[];
   const target=Number($("target").value);
@@ -121,7 +159,8 @@ function renderCharge(s,d,stat){
     ["Вошло",fmt(stat.wh_in,2,"Вт·ч")],["Отдано",fmt(stat.wh_out,2,"Вт·ч")],
     ["Вошло / отдано, А·ч",fixed(stat.ah_in,3)+" / "+fixed(stat.ah_out,3)],
     ["Мин. батареи",fmt(ch.v?.low,2,"В")],["Макс. батареи",fmt(ch.v?.high,2,"В")],
-    ["Пик разряда",fmt(Math.max(0,-ch.a?.low),2,"А")],["Время баланса",duration(d.balance_known===false?null:stat.balance_time)]
+    ["Пик разряда",fmt(Math.max(0,-ch.a?.low),2,"А")],["Пик мощности разряда",fmt(Math.max(0,-ch.w?.low),1,"Вт")],
+    ["Время баланса",duration(d.balance_known===false?null:stat.balance_time)]
   ]);
 }
 function showNTC(id,s,stats){
@@ -160,7 +199,7 @@ function renderGroups(s,d,stat){
     const group=stat.groups?.[i]??{};
     const key=node("button","№"+(i+1));key.onclick=()=>selectGroup(i);
     const bal=bit(d.balance,i),known=d.balance_known!==false;
-    a.push(rowOf([key,groupV(value),delta(value-mid),delta(value-group.start),
+    a.push(rowOf([key,groupV(value),delta(value-mid),delta(value-group.start),groupV(group.total/group.seen),
       fixed(group.low/1000,3)+" / "+fixed(group.high/1000,3),node("span",!known?"—":bal?"Вкл.":"Выкл.",bal?"mint":""),
       duration(known?group.balanced:null),delta(s[5]?.[i]),mv(group.max_drop)]));
     if(s[6]?.includes(i+1))a.at(-1).className="amber";
@@ -185,13 +224,17 @@ function renderBoard(s,d,stat,dev){
     ["MOS разряда",s?(mos&2?"Включён":"Выключен"):"—"]
   ]);
   showNTC("ntcs",s,stat);
-  text("counterStamp",d.counters?"Счётчики BMS на "+d.counter_time:"Счётчики BMS недоступны");
+  text("counterStamp",d.counters?"Счётчики BMS"+(d.counter_time?" на "+d.counter_time:""):"Счётчики BMS недоступны");
   $("protections").replaceChildren(...(state.protections??[]).flatMap((name,i)=>{
     if(i>12&&!bit(mask,i)&&!stat.trips?.[i])return [];
+    const first=stat.board_first?.[i],now=d.counters?.[i];
+    const diff=Number.isFinite(first)&&Number.isFinite(now)?now-first:null;
+    const change=stat.board_decreased?.includes(String(i))?node("span","Снизился","amber"):
+      node("span",signed(diff,0,""),diff>0?"amber":"");
     return [rowOf([name,node("span",!s?"—":bit(mask,i)?"Активна":"Не активна",bit(mask,i)?"red":""),
-                   stat.trips?.[i],d.counters?.[i]])];
+                   stat.trips?.[i],now,change])];
   }));
-  const probe=r=>d.probe_status?.[r]??(state.mirror?"Требуется прямой опрос":"—");
+  const probe=r=>d.probe_status?.[r]??(r==="AA"&&d.counters?"Из записи":state.mirror?"Требуется прямой опрос":"—");
   facts("protocol",[
     ["Защиты",hex(mask)],["Маска MOS",hex(mos)],["Маска балансировки",hex(d.balance_known===false?null:d.balance)],
     ["Слово циклов",d.cycle_word?"0x"+d.cycle_word:"—"],["Шаг тока",d.scale?fmt(1/d.scale,2,"А"):"—"],
@@ -227,7 +270,7 @@ async function readHistory(){
 }
 $("reloadHistory").onclick=readHistory;
 const timeOf=stamp=>stamp?stamp.slice(11,19)+(stamp[19]==="."?stamp.slice(19,23):".000"):"—";
-const runStatus=run=>({idle:"Завершена",gap:"Разрыв связи",stop:"Опрос остановлен",eof:"Конец записи"}[run.end]||
+const runStatus=run=>({idle:"Завершена",phone:"Пауза для телефона",gap:"Разрыв связи",stop:"Опрос остановлен",eof:"Конец записи"}[run.end]||
   (state.sample?"Под нагрузкой":"Нет свежих данных"));
 function renderLoadBrief(){
   const run=loads.at(-1);
@@ -365,7 +408,11 @@ function render(){
   const s=state.sample, [v,a,soc,mos,mask,n,temps]=s?.[1]??[],d=state.details??{},dev=state.device??{},stat=state.stats??{};
   const maxTemp=Math.max(...temperatures(s));
   const live=!!s&&!snapshot;
-  text("linkState",snapshot?"Запись":live?"На связи":state.mirror?"Нет данных":state.running?"Поиск BMS":"Остановлено");
+  const phase=state.handoff;
+  if(phase&&document.body.classList.contains("big"))setBig(false);
+  $("bigView").disabled=!!phase;
+  text("linkState",snapshot?"Запись":phase==="ready"?"Пауза для телефона":phase==="releasing"?"Отключение BLE":
+    phase==="returning"?"Жду плату":live?"На связи":state.mirror?"Нет данных":state.running?"Поиск BMS":"Остановлено");
   $("linkState").className="pill "+(live?"mint":"");
   text("model",(d.name??dev.name??state.model??"JBD")+(n?" · "+n+"S":"")+(d.firmware?" · ПО "+d.firmware:""));
   text("nGroups",n??"");
@@ -373,14 +420,19 @@ function render(){
   text("updated",snapshot?"Конец записи "+(d.timestamp??"").slice(0,19).replace("T"," "):
     s?"Обновлено "+(d.timestamp??"").slice(11,19)+" · "+fmt(state.age,1,"с")+" назад":"Нет свежих данных");
   text("status",state.stopping?"Остановка…":state.status??"Связь с локальным сервером…");
-  $("start").disabled=$("address").disabled=!!state.running||pending;
+  $("start").disabled=$("address").disabled=$("scan").disabled=!!state.running||!!state.scanning||pending;
   $("stop").disabled=!state.running||state.stopping||pending;
+  $("phoneTab").classList.toggle("waiting",!!phase);
+  renderDevices();
   $("connection").hidden=!!snapshot||!!state.mirror;
   $("csv").hidden=!!snapshot;
   $("csv").setAttribute("aria-disabled",String(!state.csv));
   if(state.csv&&!snapshot)$("csv").href="/history.csv";else $("csv").removeAttribute("href");
-  const info=snapshot?"Архив · "+state.csv+" · "+(page==="loads"?"Показаны замеры выбранной нагрузки.":"В обзоре показан последний замер. Данные не обновляются."):!s?$("status").textContent:state.mirror?
-    "Показания из работающего монитора. Расширенные регистры доступны после перезапуска основного приложения.":"";
+  const info=snapshot?"Архив · "+state.csv+" · "+(page==="loads"?"Показаны замеры выбранной нагрузки.":"В обзоре показан последний замер. Данные не обновляются."):
+    phase==="ready"&&page!=="phone"?"Опрос приостановлен. Для возврата откройте вкладку «Белый слон» и нажмите «Вернуть на ПК».":
+    phase&&page==="phone"?"":
+    !s?$("status").textContent:state.mirror?
+    "Показания из журнала работающего монитора. Чтобы передать Bluetooth телефону, закройте старый монитор и запустите обновлённый.":"";
   text("notice",info);$("notice").hidden=!info;
   const warnings=[];
   if(mask)warnings.push("Активная защита · "+(d.protection||hex(mask)));
@@ -390,9 +442,10 @@ function render(){
   if(temps?.length&&!temperatures(s).length)warnings.push("Нет показаний температуры");
   else if(temps?.some((t,i)=>t==null&&stat.sensors?.[i]?.seen))warnings.push("Пропали показания датчика температуры");
   if(s?.[6]?.length)warnings.push("Повышенная просадка · группы "+s[6].join(", "));
-  $("warning").hidden=!warnings.length||!!snapshot&&["loads","archive","journal"].includes(page);
+  $("warning").hidden=!warnings.length||!!snapshot&&["loads","archive","journal","phone"].includes(page);
   text("warning",warnings.join(" · "));
   if(page==="archive")return;
+  if(page==="phone")return renderPhone();
   if(page==="loads")return renderLoads();
   if(page==="groups")return renderGroups(s,d,stat);
   if(page==="board")return renderBoard(s,d,stat,dev);
@@ -406,7 +459,7 @@ function render(){
     node("span",mask?"Есть защита":"Нет активных защит",mask?"off":"")]:[]));
   facts("metrics",[["Напряжение",fmt(v,2,"В")],["Ток",signed(a,2,"А"),a>0?"mint":a<0?"blue":""],
     ["Мощность",signed(v*a,1,"Вт")],["Остаток",fmt(d.remaining,2,"А·ч")],["Макс. температура",temp(maxTemp)]]);
-  renderLoadBrief();renderBars(s,d,stat);renderCharge(s,d,stat);showNTC("sensors",s,stat);draw();
+  renderReserve(s,d,stat);renderLoadBrief();renderBars(s,d,stat);renderCharge(s,d,stat);showNTC("sensors",s,stat);draw();
 }
 const palette=["#6ee7c0","#77b7ff","#ffca7e","#df9bf4","#ff917e","#f8badd"];
 function series(data){
@@ -430,6 +483,12 @@ function setFrozen(hold){
   draw();
 }
 $("freeze").onclick=()=>setFrozen(!frozen);
+$("compareChart").onclick=()=>{
+  if(!chartPoint)return;
+  show("phone");
+  $("comparePoint").value="chart";
+  $("comparePoint").onchange();
+};
 function draw(){
   if(page!=="overview")return;
   const canvas=$("chart"),w=canvas.clientWidth,h=canvas.clientHeight,ratio=window.devicePixelRatio||1;
@@ -450,12 +509,9 @@ function draw(){
   const lines=series(data),left=57,right=w-8,top=12,bottom=h-26;
   const xx=t=>right-(last-t)*(right-left)/range;
   const stamp=frozen?.stamp??lastStamp;
-  const clock=t=>{
-    if(!stamp)return duration(t);
-    const date=new Date(stamp.slice(0,11)+timeOf(stamp)+"Z");
-    if(!Number.isFinite(date.getTime()))return duration(t);
-    return new Date(date.getTime()-Math.round(1000*(last-t))).toISOString().slice(11,range<=60?23:19);
-  };
+  const end=stamp?Date.parse(stamp.slice(0,11)+timeOf(stamp)+"Z"):NaN;
+  const timestamp=t=>Number.isFinite(end)?new Date(end-Math.round(1000*(last-t))).toISOString().slice(0,23):null;
+  const clock=t=>timestamp(t)?.slice(11,range<=60?23:19)??duration(t);
   let lo=Infinity,hi=-Infinity,nearest=null,dist=Infinity;
   for(const p of data){
     if(!p)continue;
@@ -470,9 +526,22 @@ function draw(){
   text("scale",frozen?"График на паузе":range>60?"Шаг около 10 с":"По замерам");
   text("periodNote","");
   ctx.font="12px Segoe UI";ctx.fillStyle="#a5b8c8";
-  if(!Number.isFinite(lo)){canvas.onkeydown=null;ctx.fillText("Нет данных за период",20,h/2);return}
+  $("chartTools").hidden=!Number.isFinite(lo);
+  if(!Number.isFinite(lo)){canvas.onclick=canvas.onkeydown=null;ctx.fillText("Нет данных за период",20,h/2);return}
+  function choose(p){
+    const [t,[v,a],cells]=p;
+    chartPoint={t,time:timestamp(t),v,a,cells};
+    text("chartHint","Выбран замер "+timeOf(chartPoint.time)+" · "+fmt(v,2,"В")+" · "+signed(a,2,"А"));
+    $("compareChart").hidden=false;
+    draw();
+  }
+  canvas.onclick=e=>{
+    const distance=p=>Math.abs(e.offsetX-xx(p[0]));
+    choose(data.reduce((best,p)=>p&&distance(p)<distance(best)?p:best,nearest));
+  };
   canvas.onkeydown=e=>{
     if(e.key==="Escape"){hover=null;draw();return}
+    if(e.key==="Enter"){e.preventDefault();choose(nearest);return}
     if(e.key!=="ArrowLeft"&&e.key!=="ArrowRight")return;
     e.preventDefault();
     const times=data.filter(Boolean).map(p=>xx(p[0]));
@@ -537,6 +606,13 @@ function draw(){
       ctx.beginPath();ctx.arc(xx(nearest[0]),yy(get(nearest)),3.3,0,2*Math.PI);ctx.fill();
     }
   });
+  if(chartPoint){
+    const pinned=data.find(p=>p?.[0]===chartPoint.t);
+    if(pinned){
+      ctx.fillStyle="#ffca7e";
+      ctx.fillRect(xx(pinned[0])-1,top,2,bottom-top);
+    }
+  }
   if(hover!=null){
     const x=xx(nearest[0]);ctx.strokeStyle="#dce8f4";ctx.lineWidth=1;
     ctx.beginPath();ctx.moveTo(x,top);ctx.lineTo(x,bottom);ctx.stroke();
@@ -548,19 +624,28 @@ $("range").onchange=$("metric").onchange=()=>{hover=null;draw()};
 new ResizeObserver(draw).observe($("chart"));
 async function control(action){
   if(pending||snapshot||state.mirror)return;
-  pending=true;text("error","");render();
+  pending=true;text("error","");text("phoneError","");render();
+  if(action==="scan")text("scanNote","Ищу платы Bluetooth…");
   try{
     const r=await fetch("/api/"+action,{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({address:action==="start"?$("address").value:""}),signal:AbortSignal.timeout(6000)});
-    if(!r.ok)throw Error((await r.json()).error);
-    $("modal").close();
+      body:JSON.stringify({address:action==="start"?$("address").value:""}),signal:AbortSignal.timeout(action==="scan"?14000:6000)});
+    const result=await r.json();
+    if(!r.ok)throw Error(result.error);
+    if(action==="scan"){state.nearby=result.boards;return}
+    if(action==="phone")state.handoff="releasing";
+    if(action==="resume")state.handoff="returning";
+    if($("modal").open)$("modal").close();
     if(action==="start")resetSession();
-  }catch(e){text("error",e.message)}
-  finally{pending=false}
+  }catch(e){text($("modal").open?"error":"phoneError",e.name==="Error"?e.message:"Нет ответа локального сервера. Проверьте состояние подключения.")}
+  finally{pending=false;render()}
 }
+$("scan").onclick=()=>control("scan");
 $("controls").onsubmit=e=>{e.preventDefault();control("start")};
 $("stop").onclick=()=>control("stop");
 function resetSession(){
+  clearComparison();
+  chartPoint=null;$("compareChart").hidden=true;
+  text("chartHint","Нажмите на график, чтобы выбрать замер для сверки с телефоном.");
   sequence=0;points=[];trend=[];loads=[];selected=0;chosenLoad=null;loadView="";
   $("loadList").replaceChildren();
   $("moment").value="peak";
@@ -597,6 +682,7 @@ async function refresh(){
     render();
   }finally{window.setTimeout(refresh,document.hidden?2500:state.sample?.[7]>2?400:900)}
 }
+document.addEventListener("DOMContentLoaded",()=>{
 if(snapshot?.library){
   document.body.classList.add("library");
   document.title="JBD · Архив";
@@ -609,3 +695,4 @@ if(snapshot?.library){
   text("groupVoltage","Последнее, В");
   accept(snapshot);
 }else{render();refresh()}
+});
